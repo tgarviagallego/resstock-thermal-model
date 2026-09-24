@@ -16,8 +16,26 @@ import math
 # Helper: Newey-West HAC standard errors
 # ============================================================
 def newey_west_cov(X, residuals, n_lags=None):
-    """
-    Returns the full HAC covariance matrix (k x k), not just the diagonal SEs.
+    """Computes the Newey-West HAC covariance matrix for OLS coefficients.
+
+    Returns the full heteroskedasticity- and autocorrelation-consistent
+    (HAC) covariance matrix, not just the diagonal standard errors, so
+    callers can build joint/group Wald tests from off-diagonal terms as
+    well as per-coefficient standard errors.
+
+    Args:
+        X: Design matrix of shape (T, k), where T is the number of
+            observations and k is the number of regressors.
+        residuals: 1-D array of length T with the model residuals
+            (y - y_pred) used to weight the outer-product terms.
+        n_lags: Number of lags to include in the HAC correction. If None,
+            it is set automatically via the Andrews (1991) rule of thumb:
+            int(4 * (T / 100) ** (2 / 9)).
+
+    Returns:
+        A (k, k) numpy array: the estimated asymptotic covariance matrix
+        of the OLS coefficient vector, HAC-corrected for heteroskedasticity
+        and autocorrelation up to n_lags.
     """
     T, k = X.shape
     if n_lags is None:
@@ -480,15 +498,55 @@ def compute_regression_coefficients(
     feature_set="baseline",
     required_columns=None,
 ):
-    """
-    Compute constrained least-squares regression (all k >= 0) for each building,
-    plus Newey-West HAC standard errors (auto lag via Andrews rule) and a
-    joint HAC F-test: H0: k1 = k2 = k3 = 0.
+    """Fits the constrained thermal regression and verifies it per building.
 
-    Output columns per building:
-        bldg_id, k1, k2, k3, mse, r_squared, nw_lags,
-        se_k1, se_k2, se_k3,
-        f_stat, f_pval
+    For each building, fits T_in(t) - T_in(t-1) = k1*[T_out(t-1)-T_in(t-1)]
+    + sum_o k2_o * I_o(t) + k3 * Q_net(t-1) via constrained least squares
+    (all k >= 0, unchanged from the original implementation), then adds
+    verification diagnostics on top of that same fit: Newey-West HAC
+    standard errors (as before), plus per-coefficient t-stats/p-values,
+    a joint HAC Wald test over all coefficients (as before, now named
+    f_stat_all/f_pval_all), group-level Wald tests for the wall/window
+    and roof orientation blocks, active-constraint flags for coefficients
+    pinned at the k>=0 boundary (whose se/t/p are not meaningful under
+    standard OLS asymptotics), and the design matrix's condition number
+    (a multicollinearity diagnostic -- ratio of largest to smallest
+    singular value of X; high values mean individual orientation
+    coefficients can be unstable even when the overall fit is good).
+
+    Structurally-absent orientations (columns identically zero for a
+    building, e.g. no north-facing roof) are excluded from the fit as
+    before, but are now reported as NaN rather than 0 for the
+    coefficient and its se/t/p, so they don't get silently averaged into
+    cross-building orientation statistics as "measured effect of zero".
+
+    Args:
+        all_ts_dict: Mapping of bldg_id -> per-building timeseries
+            DataFrame, as produced by create_building_timeseries.
+        output_dir: Base output directory (kept for interface
+            compatibility with the calling pipeline; not written to by
+            this function).
+        feature_set: Name of the feature set being fit (kept for
+            interface compatibility / logging; not used in the
+            computation itself).
+        required_columns: Mapping describing how to build each
+            regression feature from timeseries columns (see
+            create_building_timeseries / FEATURE_SETS for the expected
+            shape). Defaults to the 3-feature baseline if None.
+
+    Returns:
+        A list of dicts, one per successfully-fit building, with the
+        original columns (bldg_id, k1, k2_<orientation>, k3, mse,
+        r_squared, nw_lags, se_k1, se_k2_<orientation>, se_k3, f_stat,
+        f_pval) unchanged in meaning, plus: f_stat_all/f_pval_all (same
+        quantity as the original f_stat/f_pval, kept for backward
+        compatibility), f_stat_<group>/f_pval_<group>/q_<group> for the
+        wall/window and roof orientation groups, t_<name>/p_<name>/
+        active_constraint_<name> per coefficient, cond_number, and
+        dropped_features (comma-separated orientations excluded from
+        the fit for that building). Buildings with fewer than 2 valid
+        observations, a missing required column, or zero kept features
+        are skipped, exactly as before.
     """
     results = []
 
@@ -574,7 +632,12 @@ def compute_regression_coefficients(
         )
         coef_kept = result_lsq.x
 
-        coefficients = np.zeros(len(original_columns))
+        # NaN (not 0) for structurally-absent orientations: a building with
+        # no north-facing roof should be excluded from cross-building
+        # averages of k2_roof_north, not silently counted as "measured
+        # effect of zero" -- that would bias the average toward zero in
+        # proportion to how often the orientation is missing.
+        coefficients = np.full(len(original_columns), np.nan)
         kept_idx = np.where(keep_mask)[0]
         coefficients[kept_idx] = coef_kept
 
@@ -601,7 +664,7 @@ def compute_regression_coefficients(
         V_hac     = newey_west_cov(X_vals, residuals, n_lags=n_lags)
         se        = np.sqrt(np.diag(V_hac).clip(0))
 
-        se_full = np.zeros(len(original_columns))
+        se_full = np.full(len(original_columns), np.nan)
         se_full[kept_idx] = se
 
         # -------------------------------------------
@@ -616,6 +679,78 @@ def compute_regression_coefficients(
             f_stat = (coef_kept @ V_hac_inv @ coef_kept) / q
 
         f_pval = 1 - scipy_stats.chi2.cdf(f_stat * q, df=q)
+
+        # -------------------------------------------
+        # Verification additions (do not touch the fit above): per-
+        # coefficient t/p-values, group-level Wald tests for the wall/
+        # window and roof orientation blocks, active-constraint flags,
+        # and a multicollinearity diagnostic. Indices below match the
+        # fixed column layout already used for `coefficients`/`se_full`
+        # (0=k1, 1..8=wall/window orientations, 9..17=roof orientations,
+        # 18=k3), so nothing about how the fit itself is computed changes.
+        # -------------------------------------------
+        FEATURE_NAME_BY_INDEX = [
+            "k1",
+            "k2_east", "k2_west", "k2_northeast", "k2_southwest",
+            "k2_north", "k2_south", "k2_northwest", "k2_southeast",
+            "k2_roof",
+            "k2_roof_north", "k2_roof_northeast", "k2_roof_east",
+            "k2_roof_southeast", "k2_roof_south", "k2_roof_southwest",
+            "k2_roof_west", "k2_roof_northwest",
+            "k3",
+        ]
+        WALL_IDX = list(range(1, 9))
+        ROOF_IDX = list(range(9, 18))
+
+        # original-column-index -> position within coef_kept/V_hac
+        pos_in_kept = {orig_idx: i for i, orig_idx in enumerate(kept_idx)}
+
+        def _group_wald(idx_group):
+            """Wald chi2 test that a subset of kept coefficients is zero."""
+            sub_pos = [pos_in_kept[i] for i in idx_group if i in pos_in_kept]
+            qg = len(sub_pos)
+            if qg == 0:
+                return np.nan, np.nan, 0
+            b = coef_kept[sub_pos]
+            Vg = V_hac[np.ix_(sub_pos, sub_pos)]
+            try:
+                Vg_inv = np.linalg.inv(Vg)
+            except np.linalg.LinAlgError:
+                Vg_inv = np.linalg.pinv(Vg)
+            stat = float(b @ Vg_inv @ b) / qg
+            pval = 1 - scipy_stats.chi2.cdf(stat * qg, df=qg)
+            return stat, pval, qg
+
+        f_stat_walls, f_pval_walls, q_walls = _group_wald(WALL_IDX)
+        f_stat_roof,  f_pval_roof,  q_roof  = _group_wald(ROOF_IDX)
+
+        # Per-coefficient t-stat / p-value, full-length (NaN where dropped).
+        t_full = np.full(len(original_columns), np.nan)
+        p_full = np.full(len(original_columns), np.nan)
+        active_constraint_full = np.zeros(len(original_columns), dtype=bool)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t_kept = np.where(se > 0, coef_kept / se, np.nan)
+        p_kept = 2 * (1 - scipy_stats.norm.cdf(np.abs(t_kept)))
+        # Exact equality, not a tolerance: lsq_linear sets a coefficient to
+        # exactly 0.0 when its bound is active, and small-but-genuine
+        # coefficients are physically expected here, so a tolerance would
+        # wrongly flag a real, tiny, non-boundary estimate as constrained.
+        active_kept = (coef_kept == 0.0)
+        p_kept = np.where(active_kept, np.nan, p_kept)
+        t_kept = np.where(active_kept, np.nan, t_kept)
+
+        t_full[kept_idx] = t_kept
+        p_full[kept_idx] = p_kept
+        active_constraint_full[kept_idx] = active_kept
+
+        try:
+            cond_number = float(np.linalg.cond(X_vals))
+        except np.linalg.LinAlgError:
+            cond_number = np.nan
+
+        dropped_idx = [i for i in range(len(original_columns)) if i not in pos_in_kept]
+        dropped_features = ",".join(FEATURE_NAME_BY_INDEX[i] for i in dropped_idx)
 
         row = {
             "bldg_id":   bldg_id,
@@ -662,7 +797,22 @@ def compute_regression_coefficients(
             "se_k3":     se_full[18],
             "f_stat":    f_stat,
             "f_pval":    f_pval,
+            # ---- verification additions ----
+            "cond_number": cond_number,
+            "f_stat_all": f_stat,
+            "f_pval_all": f_pval,
+            "f_stat_k2_walls_windows": f_stat_walls,
+            "f_pval_k2_walls_windows": f_pval_walls,
+            "q_k2_walls_windows": q_walls,
+            "f_stat_k2_roof": f_stat_roof,
+            "f_pval_k2_roof": f_pval_roof,
+            "q_k2_roof": q_roof,
+            "dropped_features": dropped_features,
         }
+        for i, name in enumerate(FEATURE_NAME_BY_INDEX):
+            row[f"t_{name}"] = t_full[i]
+            row[f"p_{name}"] = p_full[i]
+            row[f"active_constraint_{name}"] = bool(active_constraint_full[i])
 
         results.append(row)
 
@@ -676,10 +826,30 @@ def _save_results_json(results_df, out_dir, feature_name):
     """
     Save regression coefficients DataFrame as a JSON file.
 
-    Structure:  { "<bldg_id>": { "k1": ..., "k2": ..., "k3": ..., "f_pval": ..., "r_squared": ..., "mse": ... }, ... }
+    Structure:  { "<bldg_id>": { "k1": ..., "k2_<orientation>": ..., "k3": ...,
+                                  "f_pval_all": ..., "f_pval_k2_walls_windows": ...,
+                                  "f_pval_k2_roof": ..., "r_squared": ..., "mse": ...,
+                                  "cond_number": ... }, ... }
+
+    Note: the previous "k2" entry in keep_cols never matched an actual
+    column (there was never a single "k2" -- only k2_<orientation>), so it
+    was silently skipped by the `if col not in row.index: continue` guard
+    below. Replaced with the real orientation columns plus the new
+    verification fields; f_pval_all is the same quantity the old f_pval
+    referred to.
     """
     out_json = out_dir / f"regression_coeff_{feature_name}.json"
-    keep_cols = ["k1", "k2", "k3", "f_pval", "r_squared", "mse"]
+    keep_cols = [
+        "k1",
+        "k2_east", "k2_west", "k2_northeast", "k2_southwest",
+        "k2_north", "k2_south", "k2_northwest", "k2_southeast",
+        "k2_roof", "k2_roof_north", "k2_roof_northeast", "k2_roof_east",
+        "k2_roof_southeast", "k2_roof_south", "k2_roof_southwest",
+        "k2_roof_west", "k2_roof_northwest",
+        "k3",
+        "r_squared", "mse", "cond_number",
+        "f_pval_all", "f_pval_k2_walls_windows", "f_pval_k2_roof",
+    ]
 
     buildings_dict = {}
     for _, row in results_df.iterrows():
