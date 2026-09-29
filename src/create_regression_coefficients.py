@@ -61,8 +61,12 @@ def newey_west_cov(X, residuals, n_lags=None):
 # Helper: Compute sun position
 # ============================================================
 def calculate_sun_position(df, lat, lon):
+    t = (
+        pd.DatetimeIndex(df["datetime"]).tz_localize("Etc/GMT+5")
+        - pd.Timedelta(minutes=7.5)
+    )
     solar_pos = pvlib.solarposition.get_solarposition(
-        time=df["datetime"],
+        time=t,
         latitude=lat,
         longitude=lon
     )
@@ -237,7 +241,6 @@ def create_building_timeseries(
 ):
     bldg_consumption_dir = output_dir / "consumption_files"
 
-    SOLAR_COL        = "out.weather.direct_normal_solar_radiation..watt_per_m2"
     WIND_COL         = "out.weather.wind_speed..meter_per_second"
     HUMIDITY_COL     = "out.outdoor_air_relative_humidity..percentage"
     OUTDOOR_TEMP_COL = "out.outdoor_air_drybulb_temp..c"
@@ -246,6 +249,10 @@ def create_building_timeseries(
     EQUIPMENT_COL = "out.electricity.plug_loads.energy_consumption..kwh"
     DHW_COL       = "out.load.hot_water.energy_delivered..kbtu"
     PEOPLE_COL    = "out.people.total_heating_rate..watt"
+
+    # Diffuse Horizontal Solar Radiation and Direct Normal Radiation
+    DHI_COL = "out.weather.diffuse_solar_radiation..watt_per_m2"
+    DNI_COL = "out.weather.direct_normal_solar_radiation..watt_per_m2"
 
     LIGHTING_FRACTION  = 1.0
     EQUIPMENT_FRACTION = 0.9
@@ -328,34 +335,13 @@ def create_building_timeseries(
                 continue
 
             # Include weather data (DNI) to the building data
-            weather_dir = input_dir / "TX_weather_data"
-            county_code = row["county_code"]
-            weather_path = weather_dir / f"{county_code}_2018.csv"
-
-            if not weather_path.exists():
-                print(f"    Warning: Missing weather file for county {county_code}")
+            missing_weather = [c for c in (DNI_COL, DHI_COL) if c not in df_bldg.columns]
+            if missing_weather:
+                print(f"    Warning: Missing {missing_weather} in consumption file for {bldg_id}")
                 continue
 
-            df_weather = pd.read_csv(weather_path)
-
-            df_weather["datetime"] = pd.to_datetime(df_weather["date_time"])
-
-            df_weather = df_weather[["datetime", "Direct Normal Radiation [W/m2]", "Diffuse Horizontal Radiation [W/m2]"]].copy()
-            df_weather.rename(columns={
-                "Direct Normal Radiation [W/m2]": "dni_wm2", # direct normal radiation
-                "Diffuse Horizontal Radiation [W/m2]": "dhi_wm2" # diffuse horizontal radiation
-            }, inplace=True)
-
-            df_weather = (
-                df_weather
-                .set_index("datetime")
-                .reindex(df_bldg["datetime"])      # create rows matching df_bldg datetimes
-                .interpolate(method="time")        # temporal interpolation
-                .fillna(0)
-            )
-
-            df_bldg["dni_wm2"] = df_weather["dni_wm2"].to_numpy()
-            df_bldg["dhi_wm2"] = df_weather["dhi_wm2"].to_numpy()
+            df_bldg["dni_wm2"] = df_bldg[DNI_COL].fillna(0)
+            df_bldg["dhi_wm2"] = df_bldg[DHI_COL].fillna(0)
 
             # -------------------------------------------------------------
             # Orientation-aware solar gain (replaces flat DNI * sqm)
@@ -401,7 +387,7 @@ def create_building_timeseries(
             ):
                 df_bldg[ts_config["heating_load_key"]] = 0
 
-            has_solar        = SOLAR_COL    in df_cols
+            has_solar        = DHI_COL in df_cols and DNI_COL in df_cols
             has_wind         = WIND_COL     in df_cols
             has_humidity     = HUMIDITY_COL in df_cols
 
@@ -420,7 +406,7 @@ def create_building_timeseries(
                 ts_config["cooling_load_key"],
                 ts_config["heating_load_key"],
             ]
-            weather_src_cols  = [c for c, f in [(SOLAR_COL, has_solar), (WIND_COL, has_wind), (HUMIDITY_COL, has_humidity)] if f]
+            weather_src_cols  = [c for c, f in [(DHI_COL, has_solar), (DNI_COL, has_solar) ,(WIND_COL, has_wind), (HUMIDITY_COL, has_humidity)] if f]
             internal_src_cols = [c for c, f in [(LIGHTING_COL, has_lighting), (EQUIPMENT_COL, has_equipment), (DHW_COL, has_dhw), (PEOPLE_COL, has_people)] if f]
             irradiance_cols = [
                 "I_east",
@@ -454,10 +440,6 @@ def create_building_timeseries(
             df_bldg["cooling_load_w"] = df_bldg["cooling_load_kbtu"] * 1172.284
             df_bldg["heating_load_w"] = df_bldg["heating_load_kbtu"] * 1172.284
 
-            # if has_solar:
-            #     df_bldg["dni_wm2"] = df_bldg[SOLAR_COL]
-            #     df_bldg["solar_radiation_w"]   = df_bldg[SOLAR_COL] * sqm
-            #     df_bldg.drop(columns=[SOLAR_COL], inplace=True)
             if has_wind:
                 df_bldg.rename(columns={WIND_COL: "wind_speed"}, inplace=True)
             if has_humidity:
@@ -660,6 +642,7 @@ def compute_regression_coefficients(
         # -------------------------------------------
         T_obs     = X_vals.shape[0]
         n_lags    = int(4 * (T_obs / 100) ** (2 / 9))
+
         residuals = y_vals - y_pred_delta
         V_hac     = newey_west_cov(X_vals, residuals, n_lags=n_lags)
         se        = np.sqrt(np.diag(V_hac).clip(0))
@@ -1152,13 +1135,13 @@ def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
     plt.show(block=True)
 
 
-def get_buildings_ids():
+def get_buildings_ids(output_dir):
+    consumption_dir = output_dir / "consumption_files"
     bldg_ids = [
         int(filename.split("-")[0])
-        for filename in os.listdir("out/consumption_files")
+        for filename in os.listdir(consumption_dir)
         if filename.endswith("-0.parquet")
     ]
-
     return bldg_ids
 
 # ============================================================
@@ -1166,13 +1149,13 @@ def get_buildings_ids():
 # ============================================================
 if __name__ == "__main__":
 
-    use_batching = True
+    use_batching = False
     batch_size   = 100
     n_workers    = 20
     save_flag    = False
 
     current_path = Path(__file__).resolve()
-    parent_dir   = current_path.parents[0]
+    parent_dir   = current_path.parents[1]
     input_dir    = parent_dir / "in"
     output_dir   = parent_dir / "out"
 
@@ -1223,16 +1206,7 @@ if __name__ == "__main__":
         },
     }
 
-    # substation_map_file = output_dir / "ercot_substation_nrel_map.parquet"
-    # if not substation_map_file.exists():
-    #     raise FileNotFoundError(f"Missing substation map: {substation_map_file}")
-
-    # substation_df = pd.read_parquet(substation_map_file, engine="fastparquet")
-    # bldg_ids = pd.to_numeric(
-    #     substation_df["bldg_id"], errors="coerce"
-    # ).dropna().astype("Int64").unique()
-
-    bldg_ids = get_buildings_ids()
+    bldg_ids = get_buildings_ids(output_dir)
     # bldg_ids = ["41805"]
 
     print(f"\n=== Found {len(bldg_ids)} unique building IDs in substation map ===")

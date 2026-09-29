@@ -3,6 +3,7 @@ from botocore import UNSIGNED
 from botocore.client import Config
 import os
 import zipfile
+from pathlib import Path
 
 bucket = "oedi-data-lake"
 prefix = (
@@ -12,8 +13,13 @@ prefix = (
     "upgrade=0/"
 )
 
-zip_dir = "in/hpxml_zips"
-extract_dir = "in/hpxml"
+current_path = Path(__file__).resolve()
+parent_dir = current_path.parents[1]
+input_dir = parent_dir / "in"
+output_dir = parent_dir / "out"
+
+zip_dir = input_dir / "hpxml_zips"
+extract_dir = input_dir / "hpxml"
 os.makedirs(zip_dir, exist_ok=True)
 os.makedirs(extract_dir, exist_ok=True)
 

@@ -3,6 +3,7 @@ from botocore import UNSIGNED
 from botocore.client import Config
 import os
 import random
+from pathlib import Path
 
 bucket = "oedi-data-lake"
 prefix = (
@@ -12,7 +13,12 @@ prefix = (
     "upgrade=0/state=TX/"
 )
 
-download_dir = "out/consumption_files"
+current_path = Path(__file__).resolve()
+parent_dir = current_path.parents[1]
+input_dir = parent_dir / "in"
+output_dir = parent_dir / "out"
+
+download_dir = output_dir / "consumption_files"
 os.makedirs(download_dir, exist_ok=True)
 
 s3 = boto3.client(

@@ -7,9 +7,14 @@ from botocore.client import Config
 # ------------------------------------------------------------------
 # Paths
 # ------------------------------------------------------------------
-UPGRADE_CSV = Path("in/TX_upgrade0.csv")
-CONSUMPTION_DIR = Path("out/consumption_files")
-WEATHER_DIR = Path("in/TX_weather_data")
+current_path = Path(__file__).resolve()
+parent_dir = current_path.parents[1]
+input_dir = parent_dir / "in"
+output_dir = parent_dir / "out"
+
+UPGRADE_CSV = input_dir / "TX_upgrade0.csv"
+CONSUMPTION_DIR = output_dir / "consumption_files"
+WEATHER_DIR = input_dir / "TX_weather_data"
 
 WEATHER_DIR.mkdir(parents=True, exist_ok=True)
 
