@@ -29,7 +29,7 @@ def newey_west_cov(X, residuals, n_lags=None):
         residuals: 1-D array of length T with the model residuals
             (y - y_pred) used to weight the outer-product terms.
         n_lags: Number of lags to include in the HAC correction. If None,
-            it is set automatically via the Andrews (1991) rule of thumb:
+            it is set automatically via the Newey & West (1994) rule:
             int(4 * (T / 100) ** (2 / 9)).
 
     Returns:
@@ -172,7 +172,12 @@ def _tilted_surface_irradiance(dni, dhi, elevation, azimuth, surface_azimuth_deg
         np.cos(elevation) * np.sin(tilt) * np.cos(azimuth - theta_rad)
         + np.sin(elevation) * np.cos(tilt)
     )
-    return dni * np.maximum(cos_incidence, 0) + dhi * (1 + np.cos(tilt)) / 2
+    # Direct beam only when the sun is above the horizon. Without this mask,
+    # rows where elevation is clipped to 0 (azimuth forced to 0 = north) but the
+    # weather file still has DNI > 0 (sunrise/sunset timing mismatch) would hand
+    # the full DNI to north-facing surfaces.
+    sun_up = np.asarray(elevation) > 0
+    return dni * np.maximum(cos_incidence, 0) * sun_up + dhi * (1 + np.cos(tilt)) / 2
 
 def wall_irradiance(dni, dhi, elevation, azimuth, wall_azimuth_deg):
     """Vertical surface (tilt = 90°) — used for walls and windows."""
@@ -613,6 +618,11 @@ def compute_regression_coefficients(
             bounds=(np.zeros(n_features), np.inf * np.ones(n_features))
         )
         coef_kept = result_lsq.x
+        # Solver-reported active set: -1 means the lower bound (k >= 0) is active.
+        # 'trf' leaves ~1e-13..1e-44 residue at the bound, so snap those to an exact 0.0
+        # before coef_kept is used for anything else (coefficients, predictions, residuals, HAC, Wald tests).
+        active_kept = (result_lsq.active_mask == -1)
+        coef_kept = np.where(active_kept, 0.0, coef_kept)
 
         # NaN (not 0) for structurally-absent orientations: a building with
         # no north-facing roof should be excluded from cross-building
@@ -632,10 +642,23 @@ def compute_regression_coefficients(
         T_in_lag    = df_lag.loc[valid_idx, "indoor_temp_c"].astype(np.float64)
         T_in_pred   = T_in_lag + y_pred_delta
 
+        # r_squared: ORIGINAL definition, computed on the temperature level T_in(t).
         ss_res    = np.sum((T_in_actual.values - T_in_pred.values) ** 2)
         ss_tot    = np.sum((T_in_actual.values - T_in_actual.mean()) ** 2)
         r_squared = (1 - ss_res / ss_tot) if ss_tot > 0 else np.nan
-        mse       = mean_squared_error(T_in_actual.values, T_in_pred.values)
+
+        # Additional (does not replace r_squared): R^2 on the temperature change
+        # dT(t) = T_in(t) - T_in(t-1). The residuals are the same as above; only
+        # the denominator differs (variance of dT instead of variance of T_in).
+        #   r_squared_dT          centered: skill vs. predicting the mean change
+        #   r_squared_persistence uncentered (the regression has no intercept):
+        #                         skill vs. the naive forecast T_in(t) = T_in(t-1)
+        ss_tot_dT_centered = np.sum((y_vals - y_vals.mean()) ** 2)
+        ss_tot_dT_zero     = np.sum(y_vals ** 2)
+        r_squared_dT          = (1 - ss_res / ss_tot_dT_centered) if ss_tot_dT_centered > 0 else np.nan
+        r_squared_persistence = (1 - ss_res / ss_tot_dT_zero) if ss_tot_dT_zero > 0 else np.nan
+
+        mse = mean_squared_error(T_in_actual.values, T_in_pred.values)
 
         # -------------------------------------------
         # Newey-West HAC covariance and SE
@@ -661,7 +684,7 @@ def compute_regression_coefficients(
             V_hac_inv = np.linalg.pinv(V_hac)
             f_stat = (coef_kept @ V_hac_inv @ coef_kept) / q
 
-        f_pval = 1 - scipy_stats.chi2.cdf(f_stat * q, df=q)
+        f_pval = scipy_stats.chi2.sf(f_stat * q, df=q)
 
         # -------------------------------------------
         # Verification additions (do not touch the fit above): per-
@@ -701,7 +724,7 @@ def compute_regression_coefficients(
             except np.linalg.LinAlgError:
                 Vg_inv = np.linalg.pinv(Vg)
             stat = float(b @ Vg_inv @ b) / qg
-            pval = 1 - scipy_stats.chi2.cdf(stat * qg, df=qg)
+            pval = scipy_stats.chi2.sf(stat * qg, df=qg)
             return stat, pval, qg
 
         f_stat_walls, f_pval_walls, q_walls = _group_wald(WALL_IDX)
@@ -714,12 +737,8 @@ def compute_regression_coefficients(
 
         with np.errstate(divide="ignore", invalid="ignore"):
             t_kept = np.where(se > 0, coef_kept / se, np.nan)
-        p_kept = 2 * (1 - scipy_stats.norm.cdf(np.abs(t_kept)))
-        # Exact equality, not a tolerance: lsq_linear sets a coefficient to
-        # exactly 0.0 when its bound is active, and small-but-genuine
-        # coefficients are physically expected here, so a tolerance would
-        # wrongly flag a real, tiny, non-boundary estimate as constrained.
-        active_kept = (coef_kept == 0.0)
+        p_kept = 2 * scipy_stats.norm.sf(np.abs(t_kept))
+
         p_kept = np.where(active_kept, np.nan, p_kept)
         t_kept = np.where(active_kept, np.nan, t_kept)
 
@@ -727,10 +746,19 @@ def compute_regression_coefficients(
         p_full[kept_idx] = p_kept
         active_constraint_full[kept_idx] = active_kept
 
+        # cond_number = sigma_max / sigma_min of the design matrix. On the raw X
+        # it mostly measures unit differences (degC vs W vs W/m2), not
+        # collinearity. So we report it on column-scaled X (each column divided
+        # by its L2 norm), which is the standard Belsley-Kuh-Welsch form.
+        # Rough reading: < 30 fine, 30-100 moderate, > 100 severe collinearity.
         try:
-            cond_number = float(np.linalg.cond(X_vals))
+            col_norm = np.linalg.norm(X_vals, axis=0)
+            col_norm[col_norm == 0] = 1.0
+            cond_number     = float(np.linalg.cond(X_vals / col_norm))
+            cond_number_raw = float(np.linalg.cond(X_vals))
         except np.linalg.LinAlgError:
-            cond_number = np.nan
+            cond_number     = np.nan
+            cond_number_raw = np.nan
 
         dropped_idx = [i for i in range(len(original_columns)) if i not in pos_in_kept]
         dropped_features = ",".join(FEATURE_NAME_BY_INDEX[i] for i in dropped_idx)
@@ -757,7 +785,9 @@ def compute_regression_coefficients(
             "k2_roof_northwest": coefficients[17],
             "k3":        coefficients[18],
             "mse":       mse,
-            "r_squared": r_squared,
+            "r_squared": r_squared,                          # original (level of T_in)
+            "r_squared_dT": r_squared_dT,                    # on dT, centered
+            "r_squared_persistence": r_squared_persistence,  # on dT, uncentered
             "nw_lags":   n_lags,
             "se_k1":     se_full[0],
             "se_k2_east": se_full[1],
@@ -781,7 +811,8 @@ def compute_regression_coefficients(
             "f_stat":    f_stat,
             "f_pval":    f_pval,
             # ---- verification additions ----
-            "cond_number": cond_number,
+            "cond_number": cond_number,            # on column-scaled X
+            "cond_number_raw": cond_number_raw,    # old value (unscaled X)
             "f_stat_all": f_stat,
             "f_pval_all": f_pval,
             "f_stat_k2_walls_windows": f_stat_walls,
@@ -830,7 +861,8 @@ def _save_results_json(results_df, out_dir, feature_name):
         "k2_roof_southeast", "k2_roof_south", "k2_roof_southwest",
         "k2_roof_west", "k2_roof_northwest",
         "k3",
-        "r_squared", "mse", "cond_number",
+        "r_squared", "r_squared_dT", "r_squared_persistence", "mse",
+        "cond_number", "cond_number_raw",
         "f_pval_all", "f_pval_k2_walls_windows", "f_pval_k2_roof",
     ]
 
@@ -916,14 +948,17 @@ def run_pipeline(
             "feature_set": feature_name,
             "features": list(feature_cols.keys()),
             "constraints": "All coefficients (k1, k2, k3) constrained to be non-negative (>= 0)",
-            "indoor_temp_rounding": "Indoor temperatures rounded to nearest 0.5 degrees C before regression and error calculation",
+            "indoor_temp_rounding": "none (the 0.5 C rounding line is commented out in the code)",
+            "r_squared": "original definition, on the level of T_in(t); r_squared_dT and r_squared_persistence are the same residuals measured against the variance of dT = T_in(t) - T_in(t-1) (centered / uncentered)",
+            "cond_number": "condition number of the column-scaled design matrix (raw value in cond_number_raw)",
             "model_form": "T_in(t) = T_in(t-1) + k1*[T_out(t-1)-T_in(t-1)] + k2*Q_rad(t) + k3*[Q_net(t-1)]",
-            "standard_errors": "Newey-West HAC, auto lag = int(4*(T/100)^(2/9)) per Andrews (1991)",
+            "standard_errors": "Newey-West HAC, lag = int(4*(T/100)^(2/9)) (Newey & West 1994 rule)",
             "p_values": "Two-sided, normal approximation (large T)",
             "source": "ercot_substation_nrel_map.parquet (unique bldg_ids)",
             "weather_source": "Embedded in consumption parquet files",
             "weather_columns": {
-                "solar_radiation": "out.weather.direct_normal_solar_radiation..watt_per_m2",
+                "dni": "out.weather.direct_normal_solar_radiation..watt_per_m2",
+                "dhi": "out.weather.diffuse_solar_radiation..watt_per_m2",
                 "wind_speed":      "out.weather.wind_speed..meter_per_second",
                 "humidity":        "out.outdoor_air_relative_humidity..percentage",
             },
@@ -1037,6 +1072,19 @@ def run_pipeline(
 # ============================================================
 # Function 4: Plot lowest R-squared buildings
 # ============================================================
+def _coef_column(feature_name):
+    """Feature name -> coefficient column in the regression CSV."""
+    if feature_name == "temp_diff_lag":
+        return "k1"
+    if feature_name == "radiation":
+        return "k2"
+    if feature_name in ("heat_minus_cool_w", "internal_gains_minus_cool_w"):
+        return "k3"
+    if feature_name.startswith("I_"):
+        return "k2_" + feature_name[len("I_"):]
+    return feature_name
+
+
 def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
     coeff_file = output_dir / "thermal_model" / feature_set / f"regression_coeff_{feature_set}.csv"
     if not coeff_file.exists():
@@ -1099,8 +1147,17 @@ def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
         if coeff_row.empty:
             continue
 
-        k_values     = [coeff_row[f"k{i}"].values[0] for i in range(1, len(feature_names) + 1) if f"k{i}" in coeff_row.columns]
-        delta_T_pred = sum(k_values[i] * X[fname] for i, fname in enumerate(feature_names) if i < len(k_values))
+        # Map every feature to its coefficient column (k1, k2_<orientation>, k3);
+        # a NaN coefficient means the feature was dropped for this building.
+        delta_T_pred = 0.0
+        for fname in feature_names:
+            ccol = _coef_column(fname)
+            if ccol not in coeff_row.columns:
+                continue
+            kval = coeff_row[ccol].values[0]
+            if np.isnan(kval):
+                continue
+            delta_T_pred = delta_T_pred + kval * X[fname]
         y_pred       = df_lag["indoor_temp_c"] + delta_T_pred
 
         valid_idx      = y_pred.dropna().index
