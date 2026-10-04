@@ -61,10 +61,10 @@ def newey_west_cov(X, residuals, n_lags=None):
 # Helper: Compute sun position
 # ============================================================
 def calculate_sun_position(df, lat, lon):
-    t = (
-        pd.DatetimeIndex(df["datetime"]).tz_localize("Etc/GMT+5")
-        - pd.Timedelta(minutes=7.5)
-    )
+    # ResStock timestamps are in EST (UTC-5). DNI/DHI are interpolated to 15 min
+    # as point values at the timestamp, so no half-step shift is applied
+    # (with a -7.5 min shift, rows with irradiance but sun below the horizon appear).
+    t = pd.DatetimeIndex(df["datetime"]).tz_localize("Etc/GMT+5")
     solar_pos = pvlib.solarposition.get_solarposition(
         time=t,
         latitude=lat,
@@ -136,7 +136,7 @@ def load_hpxml_geometry(input_dir, bldg_id):
         bdg["walls"].append({
             "orientation": orientation,
             "azimuth": azimuth,
-            "area": area,
+            "area": area, # Gross area (including doors/windows)
             "solar_absorptance": solar_absorptance,
             "u_value": 1 / r_value,
         })
@@ -196,45 +196,36 @@ def roof_irradiance(dni, dhi, elevation, azimuth, roof_azimuth_deg, tilt):
 ROOF_ORIENTATIONS = ["north", "northeast", "east", "southeast",
                      "south", "southwest", "west", "northwest"]
 
+FT2_TO_M2 = 0.092903
+
 def calculate_solar_radiation(bdg, dni, dhi, elevation, azimuth):
-    """
+    """Per-surface irradiance columns plus the aggregated regressors.
 
+    I_solar_area [W] is the one used in the regression: the sum over every
+    sun-exposed surface (exterior walls adjacent to conditioned space, and
+    roof faces) of area [m2] * irradiance [W/m2] on that surface. Wall areas
+    in the HPXML are gross, so windows are already inside them. No physical
+    factors (absorptance, SHGC, U) are applied: those are left to k2, and
+    later to the network through the building attributes.
     """
-    irradiances = {
-        "I_east": 0,       # 90
-        "I_west": 0,       # 270
-        "I_northeast": 0,  # 45
-        "I_southwest": 0,  # 225
-        "I_north": 0,      # 0
-        "I_south": 0,      # 180
-        "I_northwest": 0,  # 315
-        "I_southeast": 0,  # 135
-        "I_roof": 0
-    }
-    irradiances.update({f"I_roof_{d}": 0 for d in ROOF_ORIENTATIONS})
+    solar_area_w = 0   # sum of area [m2] * irradiance [W/m2] over all surfaces
 
-    # Walls irradiance
+    # Walls + windows + doors irradiance
     for wall in bdg["walls"]:
-        irradiances[f"I_{wall['orientation'].lower()}"] += wall_irradiance(
-            dni, dhi, elevation, azimuth, wall["azimuth"]
-        )
-
-    # Windows irradiance
-    for window in bdg["windows"]:
-        irradiances[f"I_{window['orientation'].lower()}"] += window["shgc"] * wall_irradiance(
-            dni, dhi, elevation, azimuth, window["azimuth"]
-        )
+        i_wall = wall_irradiance(dni, dhi, elevation, azimuth, wall["azimuth"])
+        solar_area_w += wall["area"] * FT2_TO_M2 * i_wall
 
     # Roof irradiance — flat faces accumulate into I_roof; pitched faces
     # (gable/hip) accumulate into their own orientation-specific slot
+    roof_keys = set()
     for roof in bdg["roofs"]:
         if roof["tilt"] == 0 or roof["orientation"] is None:
-            irradiances["I_roof"] += roof_irradiance(dni, dhi, elevation, azimuth, 0, tilt=0.0)
+            i_roof = roof_irradiance(dni, dhi, elevation, azimuth, 0, tilt=0.0)
         else:
-            key = f"I_roof_{roof['orientation'].lower()}"
-            irradiances[key] += roof_irradiance(dni, dhi, elevation, azimuth, roof["azimuth"], roof["tilt"])
+            i_roof = roof_irradiance(dni, dhi, elevation, azimuth, roof["azimuth"], roof["tilt"])
+        solar_area_w += roof["area"] * FT2_TO_M2 * i_roof
 
-    return irradiances
+    return solar_area_w
 
 # ============================================================
 # Function 1: Create building timeseries from a list of bldg_ids
@@ -356,7 +347,7 @@ def create_building_timeseries(
                 sun_elevation, sun_azimuth = calculate_sun_position(
                     df_bldg, row["latitude"], row["longitude"]
                 )
-                irradiances = calculate_solar_radiation(
+                solar_area_w = calculate_solar_radiation(
                     bdg_geom,
                     df_bldg["dni_wm2"],
                     df_bldg["dhi_wm2"],
@@ -364,8 +355,7 @@ def create_building_timeseries(
                     sun_azimuth,
                 )
 
-                for name, values in irradiances.items():
-                    df_bldg[name] = values
+                df_bldg["solar_radiation_w"] = solar_area_w
 
             except (FileNotFoundError, ET.ParseError, AttributeError, KeyError) as e:
                 print(f"    Error: HPXML geometry failed for {bldg_id} ({e})")
@@ -413,27 +403,8 @@ def create_building_timeseries(
             ]
             weather_src_cols  = [c for c, f in [(DHI_COL, has_solar), (DNI_COL, has_solar) ,(WIND_COL, has_wind), (HUMIDITY_COL, has_humidity)] if f]
             internal_src_cols = [c for c, f in [(LIGHTING_COL, has_lighting), (EQUIPMENT_COL, has_equipment), (DHW_COL, has_dhw), (PEOPLE_COL, has_people)] if f]
-            irradiance_cols = [
-                "I_east",
-                "I_west",
-                "I_northeast",
-                "I_southwest",
-                "I_north",
-                "I_south",
-                "I_northwest",
-                "I_southeast",
-                "I_roof",
-                "I_roof_north",
-                "I_roof_northeast",
-                "I_roof_east",
-                "I_roof_southeast",
-                "I_roof_south",
-                "I_roof_southwest",
-                "I_roof_west",
-                "I_roof_northwest"
-            ]
 
-            df_bldg = df_bldg[base_cols + weather_src_cols + internal_src_cols + irradiance_cols].copy()
+            df_bldg = df_bldg[base_cols + weather_src_cols + internal_src_cols + ["solar_radiation_w"]].copy()
 
             df_bldg.rename(columns={
                 OUTDOOR_TEMP_COL:                  "outdoor_temp_c",
@@ -479,33 +450,35 @@ def create_building_timeseries(
 # ============================================================
 # Function 2: Regression coefficients
 # ============================================================
+def _fit_nonneg(X_vals, y_vals):
+    """Least squares with all coefficients >= 0.
+
+    Returns (coef, active): active marks coefficients pinned at the k >= 0
+    bound. 'trf' leaves ~1e-13..1e-44 residue at the bound, so those are
+    snapped to an exact 0.0 before being used for anything else.
+    """
+    n = X_vals.shape[1]
+    res = lsq_linear(X_vals, y_vals, bounds=(np.zeros(n), np.inf * np.ones(n)))
+    active = (res.active_mask == -1)
+    return np.where(active, 0.0, res.x), active
+
+
 def compute_regression_coefficients(
     all_ts_dict,
     output_dir,
     feature_set="baseline",
     required_columns=None,
 ):
-    """Fits the constrained thermal regression and verifies it per building.
+    """Fits the constrained thermal regression per building.
 
     For each building, fits T_in(t) - T_in(t-1) = k1*[T_out(t-1)-T_in(t-1)]
-    + sum_o k2_o * I_o(t) + k3 * Q_net(t-1) via constrained least squares
-    (all k >= 0, unchanged from the original implementation), then adds
-    verification diagnostics on top of that same fit: Newey-West HAC
-    standard errors (as before), plus per-coefficient t-stats/p-values,
-    a joint HAC Wald test over all coefficients (as before, now named
-    f_stat_all/f_pval_all), group-level Wald tests for the wall/window
-    and roof orientation blocks, active-constraint flags for coefficients
-    pinned at the k>=0 boundary (whose se/t/p are not meaningful under
-    standard OLS asymptotics), and the design matrix's condition number
-    (a multicollinearity diagnostic -- ratio of largest to smallest
-    singular value of X; high values mean individual orientation
-    coefficients can be unstable even when the overall fit is good).
+    + k2 * solar_radiation_w(t) + k3 * Q_net(t-1) via constrained least
+    squares (all k >= 0), with Newey-West HAC standard errors, a joint HAC
+    Wald test over all coefficients (f_stat / f_pval) and a per-coefficient
+    p-value (NaN where the coefficient is pinned at the k >= 0 bound).
 
-    Structurally-absent orientations (columns identically zero for a
-    building, e.g. no north-facing roof) are excluded from the fit as
-    before, but are now reported as NaN rather than 0 for the
-    coefficient and its se/t/p, so they don't get silently averaged into
-    cross-building orientation statistics as "measured effect of zero".
+    Structurally-absent regressors (columns identically zero for a
+    building) are excluded from the fit and reported as NaN.
 
     Args:
         all_ts_dict: Mapping of bldg_id -> per-building timeseries
@@ -523,17 +496,10 @@ def compute_regression_coefficients(
 
     Returns:
         A list of dicts, one per successfully-fit building, with the
-        original columns (bldg_id, k1, k2_<orientation>, k3, mse,
-        r_squared, nw_lags, se_k1, se_k2_<orientation>, se_k3, f_stat,
-        f_pval) unchanged in meaning, plus: f_stat_all/f_pval_all (same
-        quantity as the original f_stat/f_pval, kept for backward
-        compatibility), f_stat_<group>/f_pval_<group>/q_<group> for the
-        wall/window and roof orientation groups, t_<name>/p_<name>/
-        active_constraint_<name> per coefficient, cond_number, and
-        dropped_features (comma-separated orientations excluded from
-        the fit for that building). Buildings with fewer than 2 valid
-        observations, a missing required column, or zero kept features
-        are skipped, exactly as before.
+        columns bldg_id, k1, k2, k3, mse, r2, nw_lags, se_k1, se_k2, se_k3,
+        f_stat, f_pval, p_k1, p_k2, p_k3. Buildings with fewer than 2 valid
+        observations, a missing required column, or zero kept features are
+        skipped.
     """
     results = []
 
@@ -613,22 +579,11 @@ def compute_regression_coefficients(
 
         n_features = X_vals.shape[1]
 
-        result_lsq = lsq_linear(
-            X_vals, y_vals,
-            bounds=(np.zeros(n_features), np.inf * np.ones(n_features))
-        )
-        coef_kept = result_lsq.x
-        # Solver-reported active set: -1 means the lower bound (k >= 0) is active.
-        # 'trf' leaves ~1e-13..1e-44 residue at the bound, so snap those to an exact 0.0
-        # before coef_kept is used for anything else (coefficients, predictions, residuals, HAC, Wald tests).
-        active_kept = (result_lsq.active_mask == -1)
-        coef_kept = np.where(active_kept, 0.0, coef_kept)
+        coef_kept, active_kept = _fit_nonneg(X_vals, y_vals)
 
-        # NaN (not 0) for structurally-absent orientations: a building with
-        # no north-facing roof should be excluded from cross-building
-        # averages of k2_roof_north, not silently counted as "measured
-        # effect of zero" -- that would bias the average toward zero in
-        # proportion to how often the orientation is missing.
+        # NaN (not 0) for structurally-absent regressors (e.g. a building
+        # with no roof column): excluded from cross-building averages
+        # instead of being counted as "measured effect of zero".
         coefficients = np.full(len(original_columns), np.nan)
         kept_idx = np.where(keep_mask)[0]
         coefficients[kept_idx] = coef_kept
@@ -642,21 +597,10 @@ def compute_regression_coefficients(
         T_in_lag    = df_lag.loc[valid_idx, "indoor_temp_c"].astype(np.float64)
         T_in_pred   = T_in_lag + y_pred_delta
 
-        # r_squared: ORIGINAL definition, computed on the temperature level T_in(t).
-        ss_res    = np.sum((T_in_actual.values - T_in_pred.values) ** 2)
-        ss_tot    = np.sum((T_in_actual.values - T_in_actual.mean()) ** 2)
-        r_squared = (1 - ss_res / ss_tot) if ss_tot > 0 else np.nan
-
-        # Additional (does not replace r_squared): R^2 on the temperature change
-        # dT(t) = T_in(t) - T_in(t-1). The residuals are the same as above; only
-        # the denominator differs (variance of dT instead of variance of T_in).
-        #   r_squared_dT          centered: skill vs. predicting the mean change
-        #   r_squared_persistence uncentered (the regression has no intercept):
-        #                         skill vs. the naive forecast T_in(t) = T_in(t-1)
-        ss_tot_dT_centered = np.sum((y_vals - y_vals.mean()) ** 2)
-        ss_tot_dT_zero     = np.sum(y_vals ** 2)
-        r_squared_dT          = (1 - ss_res / ss_tot_dT_centered) if ss_tot_dT_centered > 0 else np.nan
-        r_squared_persistence = (1 - ss_res / ss_tot_dT_zero) if ss_tot_dT_zero > 0 else np.nan
+        # r2: R^2 on the temperature level T_in(t).
+        ss_res = np.sum((T_in_actual.values - T_in_pred.values) ** 2)
+        ss_tot = np.sum((T_in_actual.values - T_in_actual.mean()) ** 2)
+        r2     = (1 - ss_res / ss_tot) if ss_tot > 0 else np.nan
 
         mse = mean_squared_error(T_in_actual.values, T_in_pred.values)
 
@@ -687,146 +631,32 @@ def compute_regression_coefficients(
         f_pval = scipy_stats.chi2.sf(f_stat * q, df=q)
 
         # -------------------------------------------
-        # Verification additions (do not touch the fit above): per-
-        # coefficient t/p-values, group-level Wald tests for the wall/
-        # window and roof orientation blocks, active-constraint flags,
-        # and a multicollinearity diagnostic. Indices below match the
-        # fixed column layout already used for `coefficients`/`se_full`
-        # (0=k1, 1..8=wall/window orientations, 9..17=roof orientations,
-        # 18=k3), so nothing about how the fit itself is computed changes.
+        # Per-coefficient p-values (two-sided, normal approximation).
+        # NaN for coefficients pinned at the k >= 0 bound (se/t/p are not
+        # meaningful there) and for structurally-absent regressors.
+        # Coefficient names follow the feature names (k1, k2, k3).
         # -------------------------------------------
-        FEATURE_NAME_BY_INDEX = [
-            "k1",
-            "k2_east", "k2_west", "k2_northeast", "k2_southwest",
-            "k2_north", "k2_south", "k2_northwest", "k2_southeast",
-            "k2_roof",
-            "k2_roof_north", "k2_roof_northeast", "k2_roof_east",
-            "k2_roof_southeast", "k2_roof_south", "k2_roof_southwest",
-            "k2_roof_west", "k2_roof_northwest",
-            "k3",
-        ]
-        WALL_IDX = list(range(1, 9))
-        ROOF_IDX = list(range(9, 18))
-
-        # original-column-index -> position within coef_kept/V_hac
-        pos_in_kept = {orig_idx: i for i, orig_idx in enumerate(kept_idx)}
-
-        def _group_wald(idx_group):
-            """Wald chi2 test that a subset of kept coefficients is zero."""
-            sub_pos = [pos_in_kept[i] for i in idx_group if i in pos_in_kept]
-            qg = len(sub_pos)
-            if qg == 0:
-                return np.nan, np.nan, 0
-            b = coef_kept[sub_pos]
-            Vg = V_hac[np.ix_(sub_pos, sub_pos)]
-            try:
-                Vg_inv = np.linalg.inv(Vg)
-            except np.linalg.LinAlgError:
-                Vg_inv = np.linalg.pinv(Vg)
-            stat = float(b @ Vg_inv @ b) / qg
-            pval = scipy_stats.chi2.sf(stat * qg, df=qg)
-            return stat, pval, qg
-
-        f_stat_walls, f_pval_walls, q_walls = _group_wald(WALL_IDX)
-        f_stat_roof,  f_pval_roof,  q_roof  = _group_wald(ROOF_IDX)
-
-        # Per-coefficient t-stat / p-value, full-length (NaN where dropped).
-        t_full = np.full(len(original_columns), np.nan)
-        p_full = np.full(len(original_columns), np.nan)
-        active_constraint_full = np.zeros(len(original_columns), dtype=bool)
+        FEATURE_NAME_BY_INDEX = [_coef_column(c) for c in original_columns]
 
         with np.errstate(divide="ignore", invalid="ignore"):
             t_kept = np.where(se > 0, coef_kept / se, np.nan)
-        p_kept = 2 * scipy_stats.norm.sf(np.abs(t_kept))
+        p_kept = np.where(active_kept, np.nan, 2 * scipy_stats.norm.sf(np.abs(t_kept)))
 
-        p_kept = np.where(active_kept, np.nan, p_kept)
-        t_kept = np.where(active_kept, np.nan, t_kept)
-
-        t_full[kept_idx] = t_kept
+        p_full = np.full(len(original_columns), np.nan)
         p_full[kept_idx] = p_kept
-        active_constraint_full[kept_idx] = active_kept
 
-        # cond_number = sigma_max / sigma_min of the design matrix. On the raw X
-        # it mostly measures unit differences (degC vs W vs W/m2), not
-        # collinearity. So we report it on column-scaled X (each column divided
-        # by its L2 norm), which is the standard Belsley-Kuh-Welsch form.
-        # Rough reading: < 30 fine, 30-100 moderate, > 100 severe collinearity.
-        try:
-            col_norm = np.linalg.norm(X_vals, axis=0)
-            col_norm[col_norm == 0] = 1.0
-            cond_number     = float(np.linalg.cond(X_vals / col_norm))
-            cond_number_raw = float(np.linalg.cond(X_vals))
-        except np.linalg.LinAlgError:
-            cond_number     = np.nan
-            cond_number_raw = np.nan
-
-        dropped_idx = [i for i in range(len(original_columns)) if i not in pos_in_kept]
-        dropped_features = ",".join(FEATURE_NAME_BY_INDEX[i] for i in dropped_idx)
-
-        row = {
-            "bldg_id":   bldg_id,
-            "k1":        coefficients[0],
-            "k2_east": coefficients[1],
-            "k2_west": coefficients[2],
-            "k2_northeast": coefficients[3],
-            "k2_southwest": coefficients[4],
-            "k2_north": coefficients[5],
-            "k2_south": coefficients[6],
-            "k2_northwest": coefficients[7],
-            "k2_southeast": coefficients[8],
-            "k2_roof": coefficients[9],
-            "k2_roof_north": coefficients[10],
-            "k2_roof_northeast": coefficients[11],
-            "k2_roof_east": coefficients[12],
-            "k2_roof_southeast": coefficients[13],
-            "k2_roof_south": coefficients[14],
-            "k2_roof_southwest": coefficients[15],
-            "k2_roof_west": coefficients[16],
-            "k2_roof_northwest": coefficients[17],
-            "k3":        coefficients[18],
-            "mse":       mse,
-            "r_squared": r_squared,                          # original (level of T_in)
-            "r_squared_dT": r_squared_dT,                    # on dT, centered
-            "r_squared_persistence": r_squared_persistence,  # on dT, uncentered
-            "nw_lags":   n_lags,
-            "se_k1":     se_full[0],
-            "se_k2_east": se_full[1],
-            "se_k2_west": se_full[2],
-            "se_k2_northeast": se_full[3],
-            "se_k2_southwest": se_full[4],
-            "se_k2_north": se_full[5],
-            "se_k2_south": se_full[6],
-            "se_k2_northwest": se_full[7],
-            "se_k2_southeast": se_full[8],
-            "se_k2_roof": se_full[9],
-            "se_k2_roof_north": se_full[10],
-            "se_k2_roof_northeast": se_full[11],
-            "se_k2_roof_east": se_full[12],
-            "se_k2_roof_southeast": se_full[13],
-            "se_k2_roof_south": se_full[14],
-            "se_k2_roof_southwest": se_full[15],
-            "se_k2_roof_west": se_full[16],
-            "se_k2_roof_northwest": se_full[17],
-            "se_k3":     se_full[18],
-            "f_stat":    f_stat,
-            "f_pval":    f_pval,
-            # ---- verification additions ----
-            "cond_number": cond_number,            # on column-scaled X
-            "cond_number_raw": cond_number_raw,    # old value (unscaled X)
-            "f_stat_all": f_stat,
-            "f_pval_all": f_pval,
-            "f_stat_k2_walls_windows": f_stat_walls,
-            "f_pval_k2_walls_windows": f_pval_walls,
-            "q_k2_walls_windows": q_walls,
-            "f_stat_k2_roof": f_stat_roof,
-            "f_pval_k2_roof": f_pval_roof,
-            "q_k2_roof": q_roof,
-            "dropped_features": dropped_features,
-        }
+        row = {"bldg_id": bldg_id}
         for i, name in enumerate(FEATURE_NAME_BY_INDEX):
-            row[f"t_{name}"] = t_full[i]
+            row[name] = coefficients[i]
+        row["mse"]     = mse
+        row["r2"]      = r2
+        row["nw_lags"] = n_lags
+        for i, name in enumerate(FEATURE_NAME_BY_INDEX):
+            row[f"se_{name}"] = se_full[i]
+        row["f_stat"] = f_stat
+        row["f_pval"] = f_pval
+        for i, name in enumerate(FEATURE_NAME_BY_INDEX):
             row[f"p_{name}"] = p_full[i]
-            row[f"active_constraint_{name}"] = bool(active_constraint_full[i])
 
         results.append(row)
 
@@ -840,31 +670,12 @@ def _save_results_json(results_df, out_dir, feature_name):
     """
     Save regression coefficients DataFrame as a JSON file.
 
-    Structure:  { "<bldg_id>": { "k1": ..., "k2_<orientation>": ..., "k3": ...,
-                                  "f_pval_all": ..., "f_pval_k2_walls_windows": ...,
-                                  "f_pval_k2_roof": ..., "r_squared": ..., "mse": ...,
-                                  "cond_number": ... }, ... }
-
-    Note: the previous "k2" entry in keep_cols never matched an actual
-    column (there was never a single "k2" -- only k2_<orientation>), so it
-    was silently skipped by the `if col not in row.index: continue` guard
-    below. Replaced with the real orientation columns plus the new
-    verification fields; f_pval_all is the same quantity the old f_pval
-    referred to.
+    Structure:  { "<bldg_id>": { "k1": ..., "k2": ..., "k3": ..., "mse": ...,
+                                  "r2": ..., ... }, ... }
+    with the same columns as the CSV (bldg_id is the key).
     """
     out_json = out_dir / f"regression_coeff_{feature_name}.json"
-    keep_cols = [
-        "k1",
-        "k2_east", "k2_west", "k2_northeast", "k2_southwest",
-        "k2_north", "k2_south", "k2_northwest", "k2_southeast",
-        "k2_roof", "k2_roof_north", "k2_roof_northeast", "k2_roof_east",
-        "k2_roof_southeast", "k2_roof_south", "k2_roof_southwest",
-        "k2_roof_west", "k2_roof_northwest",
-        "k3",
-        "r_squared", "r_squared_dT", "r_squared_persistence", "mse",
-        "cond_number", "cond_number_raw",
-        "f_pval_all", "f_pval_k2_walls_windows", "f_pval_k2_roof",
-    ]
+    keep_cols = [c for c in results_df.columns if c != "bldg_id"]
 
     buildings_dict = {}
     for _, row in results_df.iterrows():
@@ -949,9 +760,9 @@ def run_pipeline(
             "features": list(feature_cols.keys()),
             "constraints": "All coefficients (k1, k2, k3) constrained to be non-negative (>= 0)",
             "indoor_temp_rounding": "none (the 0.5 C rounding line is commented out in the code)",
-            "r_squared": "original definition, on the level of T_in(t); r_squared_dT and r_squared_persistence are the same residuals measured against the variance of dT = T_in(t) - T_in(t-1) (centered / uncentered)",
-            "cond_number": "condition number of the column-scaled design matrix (raw value in cond_number_raw)",
-            "model_form": "T_in(t) = T_in(t-1) + k1*[T_out(t-1)-T_in(t-1)] + k2*Q_rad(t) + k3*[Q_net(t-1)]",
+            "r2": "R^2 on the level of T_in(t)",
+            "model_form": "T_in(t) = T_in(t-1) + k1*[T_out(t-1)-T_in(t-1)] + k2*solar_radiation_w(t) + k3*[Q_net(t-1)]",
+            "solar_regressors": "solar_radiation_w [W] = sum over every sun-exposed surface (exterior walls adjacent to conditioned space, and roof faces) of area [m2] * irradiance [W/m2] on that surface (surface tilt/azimuth + sun position). HPXML wall areas are gross, so windows are included. No physical factors (absorptance, SHGC, U) are applied: k2 [degC/W] absorbs them, and the network is meant to learn them from the building attributes. Walls adjacent to other housing units, garages or attics are excluded. Per-orientation k2 and separate facade/roof k2 were dropped because they are not identifiable (shared diffuse term, nearly coplanar roof faces, I_facade vs I_roof_total corr 0.65-0.88).",
             "standard_errors": "Newey-West HAC, lag = int(4*(T/100)^(2/9)) (Newey & West 1994 rule)",
             "p_values": "Two-sided, normal approximation (large T)",
             "source": "ercot_substation_nrel_map.parquet (unique bldg_ids)",
@@ -1234,23 +1045,7 @@ if __name__ == "__main__":
         "baseline_internal_gains": {
             "temp_diff_lag":               ["outdoor_temp_c", "indoor_temp_c"],
 
-            "I_east": "I_east",
-            "I_west": "I_west",
-            "I_northeast": "I_northeast",
-            "I_southwest": "I_southwest",
-            "I_north": "I_north",
-            "I_south": "I_south",
-            "I_northwest": "I_northwest",
-            "I_southeast": "I_southeast",
-            "I_roof": "I_roof",
-            "I_roof_north": "I_roof_north",
-            "I_roof_northeast": "I_roof_northeast",
-            "I_roof_east": "I_roof_east",
-            "I_roof_southeast": "I_roof_southeast",
-            "I_roof_south": "I_roof_south",
-            "I_roof_southwest": "I_roof_southwest",
-            "I_roof_west": "I_roof_west",
-            "I_roof_northwest": "I_roof_northwest",
+            "radiation":                   "solar_radiation_w",
 
             "internal_gains_minus_cool_w": [
                 "heating_load_w",
