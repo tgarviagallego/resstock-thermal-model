@@ -14,7 +14,7 @@ prefix = (
 )
 
 current_path = Path(__file__).resolve()
-parent_dir = current_path.parents[1]
+parent_dir = current_path.parents[2]
 input_dir = parent_dir / "in"
 output_dir = parent_dir / "out"
 
@@ -29,7 +29,7 @@ s3 = boto3.client(
 )
 
 # Define building IDs
-consumption_dir = "out/consumption_files"
+consumption_dir = output_dir / "consumption_files"
 
 building_ids = [
     int(f.split("-")[0])
@@ -37,19 +37,20 @@ building_ids = [
     if f.endswith(".parquet")
 ]
 
-for bldg_id in building_ids:
+for i, bldg_id in enumerate(building_ids, start=1):
     zip_name = f"bldg{bldg_id:07d}-up00.zip"
     key = prefix + zip_name
     zip_path = os.path.join(zip_dir, zip_name)
+    extract_path = os.path.join(extract_dir, f"bldg{bldg_id:07d}-up00")
 
-    print(f"Downloading {zip_name}...")
+    # Skip buildings already downloaded and extracted
+    if os.path.isdir(extract_path) and os.listdir(extract_path):
+        continue
+
+    print(f"[{i}/{len(building_ids)}] Downloading {zip_name}...")
     s3.download_file(bucket, key, zip_path)
 
     print(f"Extracting {zip_name}...")
-    extract_path = os.path.join(
-        extract_dir,
-        f"bldg{bldg_id:07d}-up00"
-    )
     os.makedirs(extract_path, exist_ok=True)
 
     with zipfile.ZipFile(zip_path, "r") as zf:

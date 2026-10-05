@@ -5,6 +5,9 @@ import os
 import random
 from pathlib import Path
 
+# Number of random buildings to download; None downloads all of them
+SAMPLE_SIZE = None
+
 bucket = "oedi-data-lake"
 prefix = (
     "nrel-pds-building-stock/end-use-load-profiles-for-us-building-stock/"
@@ -14,7 +17,7 @@ prefix = (
 )
 
 current_path = Path(__file__).resolve()
-parent_dir = current_path.parents[1]
+parent_dir = current_path.parents[2]
 input_dir = parent_dir / "in"
 output_dir = parent_dir / "out"
 
@@ -39,18 +42,21 @@ for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
 
 print(f"Found {len(parquet_keys)} .parquet files.")
 
-# Randomly select 30 files
-random.seed(42)  # Optional: ensures reproducibility
-selected_keys = random.sample(parquet_keys, 30)
+# Select files to download
+if SAMPLE_SIZE is None:
+    selected_keys = parquet_keys
+else:
+    random.seed(42)  # Ensures reproducibility
+    selected_keys = random.sample(parquet_keys, SAMPLE_SIZE)
 
-print("Selected files:")
-for key in selected_keys:
-    print(f"  - {os.path.basename(key)}")
+print(f"Selected {len(selected_keys)} files.")
 
-# Download the selected files
-for key in selected_keys:
+# Download the selected files (skipping those already downloaded)
+for i, key in enumerate(selected_keys, start=1):
     filename = os.path.join(download_dir, os.path.basename(key))
-    print(f"Downloading {filename}...")
+    if os.path.exists(filename):
+        continue
+    print(f"[{i}/{len(selected_keys)}] Downloading {filename}...")
     s3.download_file(bucket, key, filename)
 
 print("Download completed.")
