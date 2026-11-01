@@ -267,8 +267,8 @@ def create_building_timeseries(
 
     RECS_TO_GEOMETRY_UNIT_ASPECT_RATIO = { # Aspect ratio: The ratio of front/back wall length to left/right wall length for the unit, excluding any protruding garage wall area.
         "Mobile Home": 1.8,
-        "Multifamily with 2–4 Units": 0.5556,
-        "Multifamily with 5+ Units": 0.5556,
+        "Multi-Family with 2 - 4 Units": 0.5556,
+        "Multi-Family with 5+ Units": 0.5556,
         "Single-Family Attached": 0.5556,
         "Single-Family Detached": 1.8
     }
@@ -1017,7 +1017,7 @@ def get_buildings_ids(output_dir):
 # ============================================================
 if __name__ == "__main__":
 
-    use_batching = False
+    use_batching = True
     batch_size   = 100
     n_workers    = 20
     save_flag    = False

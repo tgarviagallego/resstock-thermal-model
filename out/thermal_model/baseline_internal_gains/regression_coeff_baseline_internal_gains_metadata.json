@@ -25,8 +25,8 @@
     "parquet",
     "json"
   ],
-  "batched": false,
-  "batch_size": null,
-  "n_workers": null,
-  "timestamp": "2026-10-04T20:25:14.968340"
+  "batched": true,
+  "batch_size": 100,
+  "n_workers": 20,
+  "timestamp": "2026-10-08T10:40:15.277592"
 }
