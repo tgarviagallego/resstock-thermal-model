@@ -1,3 +1,27 @@
+"""Thermal model regression coefficients (k1, k2, k3) for every ResStock building.
+
+For each building the indoor temperature variation is modelled as
+
+    T_in(t) - T_in(t-1) = k1 * [T_out(t-1) - T_in(t-1)]
+                        + k2 * solar_radiation_w(t)
+                        + k3 * Q_net(t-1)
+
+with k1, k2, k3 >= 0, where solar_radiation_w is the sum of area * irradiance
+over every sun-exposed surface (walls and roof, from the HPXML files) and
+Q_net is heating + internal gains - cooling. Inputs come from the ResStock
+consumption files in out/consumption_files and the HPXML files in in/hpxml.
+
+Pipeline:
+    create_building_timeseries -> compute_regression_coefficients -> run_pipeline
+    (build the per-building time series, fit the constrained least squares, and
+    run both over batches of buildings in parallel, saving CSV/parquet/JSON).
+
+Output: out/thermal_model/<feature_set>/regression_coeff_<feature_set>.{csv,parquet,json}
+
+Usage (from src/):
+    python create_regression_coefficients.py
+"""
+import concurrent.futures
 import time
 import os
 import pandas as pd
@@ -61,6 +85,18 @@ def newey_west_cov(X, residuals, n_lags=None):
 # Helper: Compute sun position
 # ============================================================
 def calculate_sun_position(df, lat, lon):
+    """Computes the sun elevation and azimuth for every timestamp of a building.
+
+    Args:
+        df: Building time series with a "datetime" column (naive, EST).
+        lat: Latitude of the building weather file [deg].
+        lon: Longitude of the building weather file [deg].
+
+    Returns:
+        (elevation, azimuth) numpy arrays in radians. Elevation is the apparent
+        elevation clipped at 0 (sun below the horizon); azimuth is measured
+        clockwise from north and forced to 0 when the sun is below the horizon.
+    """
     # ResStock timestamps are in EST (UTC-5). DNI/DHI are interpolated to 15 min
     # as point values at the timestamp, so no half-step shift is applied
     # (with a -7.5 min shift, rows with irradiance but sun below the horizon appear).
@@ -83,6 +119,20 @@ def calculate_sun_position(df, lat, lon):
     return elevation.values, azimuth.values
 
 def load_hpxml_geometry(input_dir, bldg_id):
+    """Reads the roofs, walls and windows of a building from its HPXML file.
+
+    Only walls between the conditioned space and the outside are returned
+    (walls adjacent to other units, garages or attics are ignored).
+
+    Args:
+        input_dir: Path to the "in" directory that contains "hpxml/".
+        bldg_id: Integer building id (the folder is bldg<id:07d>-up00).
+
+    Returns:
+        Dict with the lists "roofs", "walls" and "windows". Each element is a
+        dict with orientation, azimuth [deg], area [ft2] and the surface
+        properties. Roof entries also have "tilt" [rad] (0 = flat).
+    """
     hpxml_path = input_dir / "hpxml" / f"bldg{bldg_id:07d}-up00"
     hpxml_file = hpxml_path / "home.xml"
     ns = {"h": "http://hpxmlonline.com/2023/09"}
@@ -166,7 +216,20 @@ def load_hpxml_geometry(input_dir, bldg_id):
 # ============================================================
 
 def _tilted_surface_irradiance(dni, dhi, elevation, azimuth, surface_azimuth_deg, tilt):
-    """Generic tilted-surface irradiance (isotropic diffuse sky model)."""
+    """Generic tilted-surface irradiance (isotropic diffuse sky model).
+
+    Args:
+        dni: Direct normal irradiance [W/m2] (time series).
+        dhi: Diffuse horizontal irradiance [W/m2] (time series).
+        elevation: Sun elevation [rad].
+        azimuth: Sun azimuth [rad], clockwise from north.
+        surface_azimuth_deg: Azimuth the surface faces [deg].
+        tilt: Surface tilt from the horizontal [rad] (pi/2 = vertical).
+
+    Returns:
+        Irradiance on the surface [W/m2]: direct beam (only with the sun above
+        the horizon) plus the isotropic diffuse sky component.
+    """
     theta_rad = np.radians(surface_azimuth_deg)
     cos_incidence = (
         np.cos(elevation) * np.sin(tilt) * np.cos(azimuth - theta_rad)
@@ -180,33 +243,48 @@ def _tilted_surface_irradiance(dni, dhi, elevation, azimuth, surface_azimuth_deg
     return dni * np.maximum(cos_incidence, 0) * sun_up + dhi * (1 + np.cos(tilt)) / 2
 
 def wall_irradiance(dni, dhi, elevation, azimuth, wall_azimuth_deg):
-    """Vertical surface (tilt = 90°) — used for walls and windows."""
+    """Irradiance [W/m2] on a vertical surface (tilt = 90°), for walls and windows.
+
+    Arguments as in _tilted_surface_irradiance; wall_azimuth_deg is the azimuth
+    the wall faces [deg].
+    """
     return _tilted_surface_irradiance(
         dni, dhi, elevation, azimuth, wall_azimuth_deg, tilt=math.pi / 2
     )
 
 def roof_irradiance(dni, dhi, elevation, azimuth, roof_azimuth_deg, tilt):
-    """Roof face at arbitrary tilt: 0 = flat, pitch angle = gable/hip face."""
+    """Irradiance [W/m2] on a roof face: tilt 0 = flat, pitch angle = gable/hip face.
+
+    Arguments as in _tilted_surface_irradiance; roof_azimuth_deg is the azimuth
+    the roof face looks to [deg] and tilt is in radians.
+    """
     if tilt == 0:
         # azimuth is irrelevant for a flat roof (sin(tilt)=0 kills that term),
         # but pass 0 explicitly for clarity rather than relying on it.
         return _tilted_surface_irradiance(dni, dhi, elevation, azimuth, 0, tilt=0.0)
     return _tilted_surface_irradiance(dni, dhi, elevation, azimuth, roof_azimuth_deg, tilt)
 
-ROOF_ORIENTATIONS = ["north", "northeast", "east", "southeast",
-                     "south", "southwest", "west", "northwest"]
-
 FT2_TO_M2 = 0.092903
 
 def calculate_solar_radiation(bdg, dni, dhi, elevation, azimuth):
-    """Per-surface irradiance columns plus the aggregated regressors.
+    """Solar regressor of the model: sum of area * irradiance over all surfaces.
 
-    I_solar_area [W] is the one used in the regression: the sum over every
-    sun-exposed surface (exterior walls adjacent to conditioned space, and
-    roof faces) of area [m2] * irradiance [W/m2] on that surface. Wall areas
-    in the HPXML are gross, so windows are already inside them. No physical
-    factors (absorptance, SHGC, U) are applied: those are left to k2, and
-    later to the network through the building attributes.
+    Sums, over every sun-exposed surface (exterior walls adjacent to the
+    conditioned space, and roof faces), the area [m2] times the irradiance
+    [W/m2] on that surface. Wall areas in the HPXML are gross, so windows are
+    already inside them. No physical factors (absorptance, SHGC, U) are
+    applied: those are left to k2, and later to the network through the
+    building attributes.
+
+    Args:
+        bdg: Building geometry from load_hpxml_geometry.
+        dni: Direct normal irradiance [W/m2] (time series).
+        dhi: Diffuse horizontal irradiance [W/m2] (time series).
+        elevation: Sun elevation [rad].
+        azimuth: Sun azimuth [rad], clockwise from north.
+
+    Returns:
+        Time series of the total solar input [W] (sum of area * irradiance).
     """
     solar_area_w = 0   # sum of area [m2] * irradiance [W/m2] over all surfaces
 
@@ -215,9 +293,8 @@ def calculate_solar_radiation(bdg, dni, dhi, elevation, azimuth):
         i_wall = wall_irradiance(dni, dhi, elevation, azimuth, wall["azimuth"])
         solar_area_w += wall["area"] * FT2_TO_M2 * i_wall
 
-    # Roof irradiance — flat faces accumulate into I_roof; pitched faces
-    # (gable/hip) accumulate into their own orientation-specific slot
-    roof_keys = set()
+    # Roof irradiance: flat roofs use the horizontal formula, pitched faces
+    # (gable/hip) use their own tilt and azimuth
     for roof in bdg["roofs"]:
         if roof["tilt"] == 0 or roof["orientation"] is None:
             i_roof = roof_irradiance(dni, dhi, elevation, azimuth, 0, tilt=0.0)
@@ -233,10 +310,41 @@ def calculate_solar_radiation(bdg, dni, dhi, elevation, azimuth):
 def create_building_timeseries(
     bldg_ids, input_dir, output_dir, ts_config,
     save_outputs=False,
-    skip_missing_weather=False,
 ):
+    """Builds the per-building time series used by the regression.
+
+    Reads the consumption file of each building, checks that it has the data
+    needed for k1, k2 and k3, computes the solar regressor from the HPXML
+    geometry and converts loads and internal gains to watts. Buildings that
+    cannot be fitted are skipped with a warning:
+        - no square footage / latitude-longitude entry in TX_upgrade0.parquet,
+        - no consumption file or timestamp,
+        - outdoor/indoor temperature or DNI/DHI missing or entirely NaN,
+        - all k3 inputs (heating/cooling loads and lighting, equipment, hot
+          water and people gains) missing or zero (the k3 regressor would be
+          identically zero),
+        - HPXML geometry that cannot be read.
+
+    NaN or absent individual k3 inputs are otherwise treated as 0.
+
+    Args:
+        bldg_ids: Iterable of building ids to process.
+        input_dir: Path to the "in" directory (TX_upgrade0.parquet, hpxml/).
+        output_dir: Path to the "out" directory (consumption_files/).
+        ts_config: Dict with the column names "indoor_temp_key",
+            "cooling_load_key" and "heating_load_key".
+        save_outputs: If True, saves each time series as CSV in
+            out/thermal_model/timeseries.
+
+    Returns:
+        Dict bldg_id (int) -> DataFrame with datetime, outdoor_temp_c,
+        indoor_temp_c, cooling_load_w, heating_load_w, lighting_gain_w,
+        equipment_gain_w, dhw_gain_w, people_gain_w, solar_radiation_w and the
+        optional weather columns.
+    """
     bldg_consumption_dir = output_dir / "consumption_files"
 
+    # Optional weather columns (kept in the time series if present, unused by the fit)
     WIND_COL         = "out.weather.wind_speed..meter_per_second"
     HUMIDITY_COL     = "out.outdoor_air_relative_humidity..percentage"
     OUTDOOR_TEMP_COL = "out.outdoor_air_drybulb_temp..c"
@@ -250,28 +358,35 @@ def create_building_timeseries(
     DHI_COL = "out.weather.diffuse_solar_radiation..watt_per_m2"
     DNI_COL = "out.weather.direct_normal_solar_radiation..watt_per_m2"
 
+    # Consumption columns that must always exist (and not be entirely NaN):
+    #   k1: outdoor and indoor temperature
+    #   k2: DNI and DHI (plus latitude/longitude and HPXML geometry)
+    required_consumption_cols = [
+        OUTDOOR_TEMP_COL,
+        ts_config["indoor_temp_key"],
+        DNI_COL,
+        DHI_COL,
+    ]
+
+    # Inputs of the k3 regressor (heating + internal gains - cooling). A NaN or
+    # absent column here means "no such load/gain" and is treated as 0, so a
+    # single one missing is fine (e.g. a home without air conditioning). Only
+    # if all of them are missing or zero is the regressor identically zero and
+    # k3 cannot be estimated.
+    k3_input_cols = [
+        ts_config["heating_load_key"],
+        ts_config["cooling_load_key"],
+        LIGHTING_COL,
+        EQUIPMENT_COL,
+        DHW_COL,
+        PEOPLE_COL,
+    ]
+
+    # Fraction of each internal gain that ends up as heat in the conditioned
+    # space (the hot water gain is disabled with 0)
     LIGHTING_FRACTION  = 1.0
     EQUIPMENT_FRACTION = 0.9
     DHW_FRACTION       = 0
-
-    ORIENTATION_TO_DEG = { # measured clockwise from north
-        "East": 90,
-        "West": 270,
-        "Northeast": 45,
-        "Southwest": 225,
-        "North": 0,
-        "South": 180,
-        "Northwest": 315,
-        "Southeast": 135
-    }
-
-    RECS_TO_GEOMETRY_UNIT_ASPECT_RATIO = { # Aspect ratio: The ratio of front/back wall length to left/right wall length for the unit, excluding any protruding garage wall area.
-        "Mobile Home": 1.8,
-        "Multi-Family with 2 - 4 Units": 0.5556,
-        "Multi-Family with 5+ Units": 0.5556,
-        "Single-Family Attached": 0.5556,
-        "Single-Family Detached": 1.8
-    }
 
     all_ts_dict = {}
 
@@ -287,22 +402,13 @@ def create_building_timeseries(
     if "in.weather_file_longitude" not in resstock_df.columns:
         raise KeyError("Missing 'in.weather_file_longitude' column in ResStock data")
 
-    resstock_df = resstock_df[["bldg_id", "in.sqft..ft2", "in.county", "in.weather_file_latitude", "in.weather_file_longitude",
-                               "in.orientation", "in.geometry_building_type_recs", "out.params.roof_area..ft2", 
-                               "out.params.wall_area_above_grade_exterior..ft2",
-                               "out.params.window_area..ft2"]].copy()
-    resstock_df = resstock_df.rename(columns={"in.sqft..ft2": "sqft", "in.county": "county_code", "in.weather_file_latitude": "latitude",
+    resstock_df = resstock_df[["bldg_id", "in.sqft..ft2", "in.weather_file_latitude",
+                               "in.weather_file_longitude"]].copy()
+    resstock_df = resstock_df.rename(columns={"in.sqft..ft2": "sqft", "in.weather_file_latitude": "latitude",
                                               "in.weather_file_longitude": "longitude"})
     resstock_df["bldg_id"] = pd.to_numeric(resstock_df["bldg_id"], errors="coerce").astype("Int64")
-    resstock_df["geometry_unit_orientation"] = resstock_df["in.orientation"].map(ORIENTATION_TO_DEG)
-    resstock_df["geometry_unit_aspect_ratio"] = resstock_df["in.geometry_building_type_recs"].map(RECS_TO_GEOMETRY_UNIT_ASPECT_RATIO)
-    resstock_df["sqm"] = resstock_df["sqft"] * 0.092903
-    resstock_df["roof_area_sqm"] = resstock_df["out.params.roof_area..ft2"] * 0.092903
-    resstock_df["wall_area_above_grade_exterior_sqm"] = resstock_df["out.params.wall_area_above_grade_exterior..ft2"] * 0.092903
-    resstock_df["window_area_sqm"] = resstock_df["out.params.window_area..ft2"] * 0.092903
-    resstock_df = resstock_df[["bldg_id", "sqft", "county_code", "latitude", "longitude",
-                               "geometry_unit_orientation", "geometry_unit_aspect_ratio",
-                               "sqm", "roof_area_sqm", "wall_area_above_grade_exterior_sqm", "window_area_sqm"]].copy()
+    resstock_df["sqm"] = resstock_df["sqft"] * FT2_TO_M2
+    resstock_df = resstock_df[["bldg_id", "latitude", "longitude", "sqm"]].copy()
 
     bldg_df = pd.DataFrame({"bldg_id": pd.array(list(bldg_ids), dtype="Int64")})
     merged_bldg_df = pd.merge(bldg_df, resstock_df, on="bldg_id", how="left", validate="m:1")
@@ -330,10 +436,24 @@ def create_building_timeseries(
                 print(f"    Error: {bldg_path.name} missing 'timestamp'")
                 continue
 
-            # Include weather data (DNI) to the building data
-            missing_weather = [c for c in (DNI_COL, DHI_COL) if c not in df_bldg.columns]
-            if missing_weather:
-                print(f"    Warning: Missing {missing_weather} in consumption file for {bldg_id}")
+            # The inputs of k1 and k2 must be present and not entirely NaN;
+            # otherwise the coefficients cannot be estimated and the building
+            # is skipped.
+            missing_inputs = [
+                col for col in required_consumption_cols
+                if col not in df_bldg.columns or df_bldg[col].isna().all()
+            ]
+            if missing_inputs:
+                print(f"    Warning: Missing {missing_inputs} in consumption file "
+                      f"for building {bldg_id}, skipping")
+                continue
+
+            # Skip buildings where every k3 input is missing or zero (e.g. vacant
+            # homes): the k3 regressor would be identically zero.
+            if all(col not in df_bldg.columns or (df_bldg[col].fillna(0) == 0).all()
+                   for col in k3_input_cols):
+                print(f"    Warning: Missing or all-zero {k3_input_cols} in consumption "
+                      f"file for building {bldg_id}, skipping")
                 continue
 
             df_bldg["dni_wm2"] = df_bldg[DNI_COL].fillna(0)
@@ -361,33 +481,16 @@ def create_building_timeseries(
                 print(f"    Error: HPXML geometry failed for {bldg_id} ({e})")
                 continue
 
+            # Absent heating/cooling load columns are 0 (all-NaN ones are
+            # filled with 0 in compute_regression_coefficients)
+            for load_key in (ts_config["heating_load_key"], ts_config["cooling_load_key"]):
+                if load_key not in df_bldg.columns:
+                    df_bldg[load_key] = 0
+
             df_cols = df_bldg.columns
-            if ts_config["indoor_temp_key"] not in df_cols:
-                print(f"    Error: Missing indoor temp for {bldg_id}")
-                continue
 
-            if OUTDOOR_TEMP_COL not in df_cols:
-                print(f"    Warning: Missing outdoor temp for {bldg_id}, skipping")
-                continue
-
-            if (
-                ts_config["cooling_load_key"] not in df_cols or
-                df_bldg[ts_config["cooling_load_key"]].isna().all()
-            ):
-                df_bldg[ts_config["cooling_load_key"]] = 0
-
-            if (
-                ts_config["heating_load_key"] not in df_cols or
-                df_bldg[ts_config["heating_load_key"]].isna().all()
-            ):
-                df_bldg[ts_config["heating_load_key"]] = 0
-
-            has_solar        = DHI_COL in df_cols and DNI_COL in df_cols
             has_wind         = WIND_COL     in df_cols
             has_humidity     = HUMIDITY_COL in df_cols
-
-            if not has_solar and not skip_missing_weather:
-                continue
 
             has_lighting  = LIGHTING_COL  in df_cols
             has_equipment = EQUIPMENT_COL in df_cols
@@ -401,7 +504,7 @@ def create_building_timeseries(
                 ts_config["cooling_load_key"],
                 ts_config["heating_load_key"],
             ]
-            weather_src_cols  = [c for c, f in [(DHI_COL, has_solar), (DNI_COL, has_solar) ,(WIND_COL, has_wind), (HUMIDITY_COL, has_humidity)] if f]
+            weather_src_cols  = [c for c, f in [(DHI_COL, True), (DNI_COL, True), (WIND_COL, has_wind), (HUMIDITY_COL, has_humidity)] if f]
             internal_src_cols = [c for c, f in [(LIGHTING_COL, has_lighting), (EQUIPMENT_COL, has_equipment), (DHW_COL, has_dhw), (PEOPLE_COL, has_people)] if f]
 
             df_bldg = df_bldg[base_cols + weather_src_cols + internal_src_cols + ["solar_radiation_w"]].copy()
@@ -516,7 +619,6 @@ def compute_regression_coefficients(
 
         df["cooling_load_w"] = df["cooling_load_w"].fillna(0)
         df["heating_load_w"] = df["heating_load_w"].fillna(0)
-        # df["indoor_temp_c"]  = (df["indoor_temp_c"] * 2).round() / 2
 
         df_lag = df.shift(1)
 
@@ -667,8 +769,7 @@ def compute_regression_coefficients(
 # Helper: Save regression results as JSON
 # ============================================================
 def _save_results_json(results_df, out_dir, feature_name):
-    """
-    Save regression coefficients DataFrame as a JSON file.
+    """Saves the regression coefficients DataFrame as a JSON file.
 
     Structure:  { "<bldg_id>": { "k1": ..., "k2": ..., "k3": ..., "mse": ...,
                                   "r2": ..., ... }, ... }
@@ -703,8 +804,21 @@ def _save_results_json(results_df, out_dir, feature_name):
 # Worker function
 # ============================================================
 def _worker(args):
+    """Processes one batch of buildings (runs in a worker process).
+
+    Builds the time series of the batch, fits every feature set and writes the
+    batch results to a temporary parquet file in tmp_dir.
+
+    Args:
+        args: Tuple (batch_idx, batch_ids, input_dir, output_dir, ts_config,
+            feature_sets, save_outputs, tmp_dir).
+
+    Returns:
+        Dict feature_set -> number of buildings fitted in the batch, or an
+        error string "ERROR in batch <idx>: ..." if the batch failed.
+    """
     (batch_idx, batch_ids, input_dir, output_dir,
-     ts_config, feature_sets, save_outputs, skip_missing_weather, tmp_dir) = args
+     ts_config, feature_sets, save_outputs, tmp_dir) = args
 
     try:
         ts_dict = create_building_timeseries(
@@ -713,7 +827,6 @@ def _worker(args):
             output_dir=output_dir,
             ts_config=ts_config,
             save_outputs=save_outputs,
-            skip_missing_weather=skip_missing_weather,
         )
 
         counts = {}
@@ -741,13 +854,31 @@ def _worker(args):
 def run_pipeline(
     bldg_ids, input_dir, output_dir, ts_config, feature_sets,
     save_outputs=False,
-    skip_missing_weather=False,
     batch=False,
     batch_size=100,
     n_workers=24,
 ):
-    import concurrent.futures
+    """Runs the whole pipeline and saves the regression coefficients.
 
+    For every feature set it writes a metadata JSON and then, for all the
+    buildings, the CSV, parquet and JSON with the coefficients. In batch mode
+    the buildings are split into batches processed in parallel by a pool of
+    worker processes and merged at the end; otherwise everything runs in this
+    process.
+
+    Args:
+        bldg_ids: Iterable of building ids.
+        input_dir: Path to the "in" directory.
+        output_dir: Path to the "out" directory.
+        ts_config: Column names of the indoor temperature and the loads (see
+            create_building_timeseries).
+        feature_sets: Dict feature_set name -> {feature: columns} (see
+            compute_regression_coefficients).
+        save_outputs: If True, also saves each building time series as CSV.
+        batch: Whether to process the buildings in parallel batches.
+        batch_size: Buildings per batch (batch mode only).
+        n_workers: Number of worker processes (batch mode only).
+    """
     bldg_ids_list = list(bldg_ids)
     total = len(bldg_ids_list)
 
@@ -759,13 +890,13 @@ def run_pipeline(
             "feature_set": feature_name,
             "features": list(feature_cols.keys()),
             "constraints": "All coefficients (k1, k2, k3) constrained to be non-negative (>= 0)",
-            "indoor_temp_rounding": "none (the 0.5 C rounding line is commented out in the code)",
+            "indoor_temp_rounding": "none",
             "r2": "R^2 on the level of T_in(t)",
             "model_form": "T_in(t) = T_in(t-1) + k1*[T_out(t-1)-T_in(t-1)] + k2*solar_radiation_w(t) + k3*[Q_net(t-1)]",
             "solar_regressors": "solar_radiation_w [W] = sum over every sun-exposed surface (exterior walls adjacent to conditioned space, and roof faces) of area [m2] * irradiance [W/m2] on that surface (surface tilt/azimuth + sun position). HPXML wall areas are gross, so windows are included. No physical factors (absorptance, SHGC, U) are applied: k2 [degC/W] absorbs them, and the network is meant to learn them from the building attributes. Walls adjacent to other housing units, garages or attics are excluded. Per-orientation k2 and separate facade/roof k2 were dropped because they are not identifiable (shared diffuse term, nearly coplanar roof faces, I_facade vs I_roof_total corr 0.65-0.88).",
             "standard_errors": "Newey-West HAC, lag = int(4*(T/100)^(2/9)) (Newey & West 1994 rule)",
             "p_values": "Two-sided, normal approximation (large T)",
-            "source": "ercot_substation_nrel_map.parquet (unique bldg_ids)",
+            "source": "out/consumption_files (all buildings with a consumption file)",
             "weather_source": "Embedded in consumption parquet files",
             "weather_columns": {
                 "dni": "out.weather.direct_normal_solar_radiation..watt_per_m2",
@@ -794,7 +925,7 @@ def run_pipeline(
 
         worker_args = [
             (batch_idx, batch_ids, input_dir, output_dir,
-             ts_config, feature_sets, save_outputs, skip_missing_weather, tmp_dir)
+             ts_config, feature_sets, save_outputs, tmp_dir)
             for batch_idx, batch_ids in enumerate(batches)
         ]
 
@@ -857,7 +988,6 @@ def run_pipeline(
             output_dir=output_dir,
             ts_config=ts_config,
             save_outputs=save_outputs,
-            skip_missing_weather=skip_missing_weather,
         )
 
         for feature_name, feature_cols in feature_sets.items():
@@ -897,6 +1027,18 @@ def _coef_column(feature_name):
 
 
 def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
+    """Plots the 3 buildings with the lowest R^2 of the saved regression.
+
+    Rebuilds the prediction T_in(t-1) + sum(k * regressor) of each building
+    from the saved coefficients and compares it with the real indoor
+    temperature. Plots are shown and saved in
+    out/thermal_model/<feature_set>/plots. It is not called by the main script.
+
+    Args:
+        all_ts_dict: Dict bldg_id -> time series (from create_building_timeseries).
+        output_dir: Path to the "out" directory.
+        feature_set: Name of the feature set whose coefficients CSV is read.
+    """
     coeff_file = output_dir / "thermal_model" / feature_set / f"regression_coeff_{feature_set}.csv"
     if not coeff_file.exists():
         print(f"Regression coefficients file not found: {coeff_file}")
@@ -916,7 +1058,6 @@ def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
     for bldg_id, df in all_ts_dict.items():
         df["heating_load_w"] = df["heating_load_w"].fillna(0)
         df["cooling_load_w"] = df["cooling_load_w"].fillna(0)
-        # df["indoor_temp_c"]  = (df["indoor_temp_c"] * 2).round() / 2
         df_lag = df.shift(1)
 
         X_dict = {}
@@ -1004,6 +1145,14 @@ def plot_lowest_r2_buildings(all_ts_dict, output_dir, feature_set="baseline"):
 
 
 def get_buildings_ids(output_dir):
+    """Returns the ids of all the buildings that have a consumption file.
+
+    Args:
+        output_dir: Path to the "out" directory (with consumption_files/).
+
+    Returns:
+        List of integer building ids (from the "<bldg_id>-0.parquet" names).
+    """
     consumption_dir = output_dir / "consumption_files"
     bldg_ids = [
         int(filename.split("-")[0])
@@ -1037,11 +1186,6 @@ if __name__ == "__main__":
     # FEATURE SETS
     # =========================================================
     FEATURE_SETS = {
-        # "baseline": {
-        #     "temp_diff_lag":     ["outdoor_temp_c", "indoor_temp_c"],
-        #     "radiation":         "solar_radiation_w",
-        #     "heat_minus_cool_w": ["heating_load_w", "cooling_load_w"],
-        # },
         "baseline_internal_gains": {
             "temp_diff_lag":               ["outdoor_temp_c", "indoor_temp_c"],
 
@@ -1059,9 +1203,8 @@ if __name__ == "__main__":
     }
 
     bldg_ids = get_buildings_ids(output_dir)
-    # bldg_ids = ["41805"]
 
-    print(f"\n=== Found {len(bldg_ids)} unique building IDs in substation map ===")
+    print(f"\n=== Found {len(bldg_ids)} unique building IDs in consumption_files ===")
     print(f"=== Feature sets: {', '.join(FEATURE_SETS.keys())} ===")
     print(f"=== Concurrent: {use_batching} | Batch size: {batch_size} | Workers: {n_workers if use_batching else 'N/A'} ===\n")
 
@@ -1074,7 +1217,6 @@ if __name__ == "__main__":
         ts_config=ts_config,
         feature_sets=FEATURE_SETS,
         save_outputs=save_flag,
-        skip_missing_weather=True,
         batch=use_batching,
         batch_size=batch_size,
         n_workers=n_workers,

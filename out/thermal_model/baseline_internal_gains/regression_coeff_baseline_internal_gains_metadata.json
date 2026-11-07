@@ -6,13 +6,13 @@
     "internal_gains_minus_cool_w"
   ],
   "constraints": "All coefficients (k1, k2, k3) constrained to be non-negative (>= 0)",
-  "indoor_temp_rounding": "none (the 0.5 C rounding line is commented out in the code)",
+  "indoor_temp_rounding": "none",
   "r2": "R^2 on the level of T_in(t)",
   "model_form": "T_in(t) = T_in(t-1) + k1*[T_out(t-1)-T_in(t-1)] + k2*solar_radiation_w(t) + k3*[Q_net(t-1)]",
   "solar_regressors": "solar_radiation_w [W] = sum over every sun-exposed surface (exterior walls adjacent to conditioned space, and roof faces) of area [m2] * irradiance [W/m2] on that surface (surface tilt/azimuth + sun position). HPXML wall areas are gross, so windows are included. No physical factors (absorptance, SHGC, U) are applied: k2 [degC/W] absorbs them, and the network is meant to learn them from the building attributes. Walls adjacent to other housing units, garages or attics are excluded. Per-orientation k2 and separate facade/roof k2 were dropped because they are not identifiable (shared diffuse term, nearly coplanar roof faces, I_facade vs I_roof_total corr 0.65-0.88).",
   "standard_errors": "Newey-West HAC, lag = int(4*(T/100)^(2/9)) (Newey & West 1994 rule)",
   "p_values": "Two-sided, normal approximation (large T)",
-  "source": "ercot_substation_nrel_map.parquet (unique bldg_ids)",
+  "source": "out/consumption_files (all buildings with a consumption file)",
   "weather_source": "Embedded in consumption parquet files",
   "weather_columns": {
     "dni": "out.weather.direct_normal_solar_radiation..watt_per_m2",
@@ -28,5 +28,5 @@
   "batched": true,
   "batch_size": 100,
   "n_workers": 20,
-  "timestamp": "2026-10-08T10:40:15.277592"
+  "timestamp": "2026-11-07T19:35:12.814011"
 }
