@@ -4,10 +4,14 @@ Buildings: those present in out/consumption_files AND in the regression
 coefficients CSV (some downloaded buildings were never used by
 create_regression_coefficients.py because they are not in TX_upgrade0.parquet).
 
-Attributes: the 34 attributes listed in study_attributes.ipynb, read from
-in/TX_upgrade0.parquet. Attributes whose value maps to several variables through
-the ResStock documentation tables are split into one column per variable
-(numeric variables as numbers, nominal ones as text). Column names follow
+Attributes, read from in/TX_upgrade0.parquet:
+  - the 34 building envelope attributes listed in study_attributes.ipynb, and
+  - HVAC, thermostat setpoint, location and household attributes (see
+    HVAC_NUMERIC_ATTRIBUTES, PARSED_ATTRIBUTES and TEXT_ATTRIBUTES).
+Attributes whose value maps to several variables through the ResStock
+documentation tables are split into one column per variable (numeric variables
+as numbers, nominal ones as text). Text values that hold a number ("75F",
+"10+", "20% Conditioned") are parsed into numeric columns. Column names follow
 "<attribute>.<variable>" for expanded attributes; attributes used as-is keep
 their original name.
 
@@ -57,6 +61,64 @@ NUMERIC_ATTRIBUTES = [
     "out.params.window_area..ft2",
     "in.geometry_stories",
     "in.ground_thermal_conductivity",
+    # HVAC sizes (kBtu/hr) and weather file location (deg)
+    "out.params.size_cooling_system_primary..kbtu_per_hr",
+    "out.params.size_heat_pump_backup_primary..kbtu_per_hr",
+    "out.params.size_heating_system_primary..kbtu_per_hr",
+    "in.weather_file_latitude",
+    "in.weather_file_longitude",
+]
+
+# Attributes kept as text (one column, original name): categorical variables of
+# the HVAC system, the thermostat schedule, the location and the household.
+# (in.heating/cooling_unavailable_period are not included: they are date ranges
+# with hundreds of values, summarized by the *_unavailable_days columns.)
+TEXT_ATTRIBUTES = [
+    # HVAC
+    "in.ceiling_fan",
+    "in.duct_location",
+    "in.heating_fuel",
+    "in.hvac_cooling_efficiency",
+    "in.hvac_cooling_type",
+    "in.hvac_has_ducts",
+    "in.hvac_has_shared_system",
+    "in.hvac_has_zonal_electric_heating",
+    "in.hvac_heating_efficiency",
+    "in.hvac_heating_type",
+    "in.hvac_heating_type_and_fuel",
+    "in.hvac_shared_efficiencies",
+    # Thermostat schedule
+    "in.cooling_setpoint_has_offset",
+    "in.cooling_setpoint_offset_period",
+    "in.heating_setpoint_has_offset",
+    "in.heating_setpoint_offset_period",
+    # Location
+    "in.county",
+    "in.city",
+    "in.ashrae_iecc_climate_zone_2004",
+    "in.building_america_climate_zone",
+    # Household
+    "in.clothes_dryer",
+    "in.clothes_washer",
+    "in.cooking_range",
+    "in.dishwasher",
+    "in.lighting",
+    "in.misc_extra_refrigerator",
+    "in.misc_freezer",
+    "in.misc_gas_fireplace",
+    "in.misc_gas_grill",
+    "in.misc_gas_lighting",
+    "in.misc_hot_tub_spa",
+    "in.misc_pool",
+    "in.misc_pool_heater",
+    "in.misc_pool_pump",
+    "in.misc_well_pump",
+    "in.refrigerator",
+    "in.usage_level",
+    "in.water_heater_efficiency",
+    "in.water_heater_fuel",
+    "in.water_heater_in_unit",
+    "in.water_heater_location",
 ]
 
 # Equivalence tables from the ResStock documentation (see study_attributes.ipynb).
@@ -288,6 +350,56 @@ def parse_neighbors(value):
     raise ValueError(f"Unexpected in.neighbors value: {value!r}")
 
 
+def parse_number(value):
+    """First number found in a text value; 'None' -> 0.
+
+    '75F' -> [75.0], '12F' -> [12.0], '10+' -> [10.0], '100% Usage' -> [100.0],
+    '20% Conditioned' -> [20.0], '104%' -> [104.0], '3' -> [3.0].
+    """
+    if value == "None":
+        return [0.0]
+    match = re.search(r"-?\d+(?:\.\d+)?", value)
+    if match is None:
+        raise ValueError(f"No number found in value: {value!r}")
+    return [float(match.group())]
+
+
+UNAVAILABLE_DAYS = {
+    "Never": 0, "1 day": 1, "3 days": 3, "1 week": 7, "2 weeks": 14,
+    "1 month": 30, "3 months": 90, "Year round": 365,
+}
+
+
+def parse_unavailable_days(value):
+    """'1 week' -> [7.0]: days per year the HVAC is unavailable (Never -> 0)."""
+    if value not in UNAVAILABLE_DAYS:
+        raise ValueError(f"Unexpected unavailable days value: {value!r}")
+    return [float(UNAVAILABLE_DAYS[value])]
+
+
+def parse_vintage(value):
+    """'1980s' -> [1980.0]; '<1940' -> [1930.0] (decade of construction)."""
+    match = re.fullmatch(r"(<)?(\d{4})s?", value)
+    if match is None:
+        raise ValueError(f"Unexpected in.vintage value: {value!r}")
+    year = float(match.group(2))
+    return [year - 10 if match.group(1) else year]
+
+
+def parse_duct(value):
+    """'30% Leakage to Outside, R-8' -> [30.0, 8.0]; 'None' -> [0, 0].
+
+    Returns [leakage to outside (%), duct insulation R-value]; 'Uninsulated'
+    is R-0. Buildings without ducts ('None') get zeros (see in.hvac_has_ducts).
+    """
+    if value == "None":
+        return [0.0, 0.0]
+    match = re.fullmatch(r"(\d+)% Leakage to Outside, (?:Uninsulated|R-(\d+))", value)
+    if match is None:
+        raise ValueError(f"Unexpected in.duct_leakage_and_insulation value: {value!r}")
+    return [float(match.group(1)), float(match.group(2) or 0)]
+
+
 # attribute -> (variable names, parsing function)
 PARSED_ATTRIBUTES = {
     "in.infiltration": (["infiltration_ach50"], parse_infiltration),
@@ -296,6 +408,27 @@ PARSED_ATTRIBUTES = {
         parse_window_areas,
     ),
     "in.neighbors": (["neighbor_left_distance", "neighbor_right_distance"], parse_neighbors),
+    # Thermostat: setpoints and offsets in F, unavailable days per year
+    "in.cooling_setpoint": (["cooling_setpoint_f"], parse_number),
+    "in.heating_setpoint": (["heating_setpoint_f"], parse_number),
+    "in.cooling_setpoint_offset_magnitude": (["cooling_setpoint_offset_f"], parse_number),
+    "in.heating_setpoint_offset_magnitude": (["heating_setpoint_offset_f"], parse_number),
+    "in.cooling_unavailable_days": (["cooling_unavailable_days"], parse_unavailable_days),
+    "in.heating_unavailable_days": (["heating_unavailable_days"], parse_unavailable_days),
+    # HVAC
+    "in.duct_leakage_and_insulation": (["duct_leakage_pct", "duct_insulation_r"], parse_duct),
+    "in.hvac_cooling_partial_space_conditioning": (["cooling_conditioned_pct"], parse_number),
+    # Household
+    "in.bedrooms": (["bedrooms"], parse_number),
+    "in.occupants": (["occupants"], parse_number),
+    "in.vintage": (["vintage_decade"], parse_vintage),
+    "in.clothes_dryer_usage_level": (["clothes_dryer_usage_pct"], parse_number),
+    "in.clothes_washer_usage_level": (["clothes_washer_usage_pct"], parse_number),
+    "in.cooking_range_usage_level": (["cooking_range_usage_pct"], parse_number),
+    "in.dishwasher_usage_level": (["dishwasher_usage_pct"], parse_number),
+    "in.refrigerator_usage_level": (["refrigerator_usage_pct"], parse_number),
+    "in.plug_loads": (["plug_loads_pct"], parse_number),
+    "in.plug_load_diversity": (["plug_load_diversity_pct"], parse_number),
 }
 
 
@@ -363,7 +496,8 @@ def main():
         coeffs = coeffs[~has_nan_k]
 
     # Attributes, only for the selected buildings
-    attributes = (NUMERIC_ATTRIBUTES + list(EQUIVALENCE_TABLES) + list(PARSED_ATTRIBUTES))
+    attributes = (NUMERIC_ATTRIBUTES + list(EQUIVALENCE_TABLES) + list(PARSED_ATTRIBUTES)
+                  + TEXT_ATTRIBUTES)
     metadata = pd.read_parquet(metadata_file, engine="fastparquet",
                                columns=["bldg_id"] + attributes)
     metadata = metadata[metadata["bldg_id"].isin(coeffs["bldg_id"])].set_index("bldg_id")
@@ -373,7 +507,7 @@ def main():
     if missing:
         raise ValueError(f"{len(missing)} buildings with coefficients are not in TX_upgrade0.parquet")
 
-    # Build the attribute columns in the order of the notebook list
+    # Build the attribute columns (numeric, tables, parsed, text)
     parts = {}
     for attribute in attributes:
         series = metadata[attribute]
@@ -382,6 +516,8 @@ def main():
         elif attribute in EQUIVALENCE_TABLES:
             variables, table = EQUIVALENCE_TABLES[attribute]
             parts[attribute] = expand_table_attribute(series, variables, table, attribute)
+        elif attribute in TEXT_ATTRIBUTES:
+            parts[attribute] = series.astype(str).to_frame()
         else:
             variables, parser = PARSED_ATTRIBUTES[attribute]
             parts[attribute] = expand_parsed_attribute(series, variables, parser, attribute)
