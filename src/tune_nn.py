@@ -1,7 +1,7 @@
 """Hyperparameter tuning of the neural network with Optuna.
 
 Searches the architecture (number and width of the hidden layers), dropout,
-learning rate, weight decay and batch size. The space favours small networks
+learning rate, weight decay and batch size. The space favors small networks
 (1-3 layers of up to 256 units) and strong regularization (dropout 0.1-0.6,
 weight decay 1e-4 to 1e-1), because larger networks overfit: the first search
 ended with 4 x 256 units and a train R2 of 0.98 against 0.78-0.90 in test. Every trial trains the network on

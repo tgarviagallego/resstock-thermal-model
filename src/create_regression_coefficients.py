@@ -1,6 +1,6 @@
 """Thermal model regression coefficients (k1, k2, k3) for every ResStock building.
 
-For each building the indoor temperature variation is modelled as
+For each building the indoor temperature variation is modeled as
 
     T_in(t) - T_in(t-1) = k1 * [T_out(t-1) - T_in(t-1)]
                         + k2 * solar_radiation_w(t)

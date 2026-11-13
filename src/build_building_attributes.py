@@ -4,10 +4,17 @@ Buildings: those present in out/consumption_files AND in the regression
 coefficients CSV (some downloaded buildings were never used by
 create_regression_coefficients.py because they are not in TX_upgrade0.parquet).
 
-Attributes, read from in/TX_upgrade0.parquet:
-  - the 34 building envelope attributes listed in study_attributes.ipynb, and
-  - HVAC, thermostat setpoint, location and household attributes (see
-    HVAC_NUMERIC_ATTRIBUTES, PARSED_ATTRIBUTES and TEXT_ATTRIBUTES).
+Attributes, all of them inputs of EnergyPlus-OpenStudio-HPXML:
+  - read from in/TX_upgrade0.parquet: the building envelope attributes listed in
+    study_attributes.ipynb, plus HVAC, thermostat setpoint, location and
+    household attributes (see NUMERIC_ATTRIBUTES, EQUIVALENCE_TABLES,
+    PARSED_ATTRIBUTES and TEXT_ATTRIBUTES), and
+  - the construction attributes of the HPXML files, from
+    out/features/hpxml_attributes.csv (run extract_hpxml_attributes.py first),
+    with column names "hpxml.<name>", and
+  - the climate descriptors of the weather file, from
+    out/features/climate_attributes.csv (run extract_climate_attributes.py first),
+    with column names "climate.<name>".
 Attributes whose value maps to several variables through the ResStock
 documentation tables are split into one column per variable (numeric variables
 as numbers, nominal ones as text). Text values that hold a number ("75F",
@@ -33,6 +40,8 @@ consumption_files_dir = root_dir / "out" / "consumption_files"
 metadata_file = root_dir / "in" / "TX_upgrade0.parquet"
 coeff_file = (root_dir / "out" / "thermal_model" / "baseline_internal_gains"
               / "regression_coeff_baseline_internal_gains.csv")
+hpxml_file = root_dir / "out" / "features" / "hpxml_attributes.csv"
+climate_file = root_dir / "out" / "features" / "climate_attributes.csv"
 output_file = root_dir / "out" / "features" / "building_attributes.csv"
 
 # Thermal model coefficients, in the model
@@ -42,29 +51,16 @@ output_file = root_dir / "out" / "features" / "building_attributes.csv"
 # those buildings are removed from the output.
 K_COLUMNS = ["k1", "k2", "k3"]
 
-# Attributes used as they are (already numeric): the cost multipliers
-# (out.params.*, areas in ft2 and lengths in ft), floor area, number of stories
+# Attributes used as they are (already numeric): floor area, number of stories
 # and ground thermal conductivity (Btu/hr-ft-F). Original column names are kept.
+# The out.params.* columns (cost multipliers such as areas and HVAC sizes) are not
+# used: the ResStock workflow computes them, they are not inputs of EnergyPlus.
+# The exact areas come from the HPXML files instead (see hpxml_file).
 NUMERIC_ATTRIBUTES = [
     "in.sqft..ft2",
-    "out.params.door_area..ft2",
-    "out.params.duct_unconditioned_surface_area..ft2",
-    "out.params.floor_area_attic..ft2",
-    "out.params.floor_area_foundation..ft2",
-    "out.params.floor_area_lighting..ft2",
-    "out.params.rim_joist_area_above_grade_exterior..ft2",
-    "out.params.roof_area..ft2",
-    "out.params.slab_perimeter_exposed_conditioned..ft",
-    "out.params.wall_area_above_grade_conditioned..ft2",
-    "out.params.wall_area_above_grade_exterior..ft2",
-    "out.params.wall_area_below_grade..ft2",
-    "out.params.window_area..ft2",
     "in.geometry_stories",
     "in.ground_thermal_conductivity",
-    # HVAC sizes (kBtu/hr) and weather file location (deg)
-    "out.params.size_cooling_system_primary..kbtu_per_hr",
-    "out.params.size_heat_pump_backup_primary..kbtu_per_hr",
-    "out.params.size_heating_system_primary..kbtu_per_hr",
+    # Weather file location (deg)
     "in.weather_file_latitude",
     "in.weather_file_longitude",
 ]
@@ -92,7 +88,7 @@ TEXT_ATTRIBUTES = [
     "in.cooling_setpoint_offset_period",
     "in.heating_setpoint_has_offset",
     "in.heating_setpoint_offset_period",
-    # Location
+    # Location (the climate enters through climate_attributes.csv, not through the place)
     "in.county",
     "in.city",
     "in.ashrae_iecc_climate_zone_2004",
@@ -522,6 +518,22 @@ def main():
             variables, parser = PARSED_ATTRIBUTES[attribute]
             parts[attribute] = expand_parsed_attribute(series, variables, parser, attribute)
     df_attributes = pd.concat(parts.values(), axis=1)
+
+    # Attributes made by the extraction scripts: construction attributes of the HPXML
+    # files and climate descriptors of the weather file.
+    # keep_default_na=False: text values such as "none" are real categories.
+    for extra_file, script in ((hpxml_file, "extract_hpxml_attributes.py"),
+                               (climate_file, "extract_climate_attributes.py")):
+        if not extra_file.exists():
+            raise FileNotFoundError(f"{extra_file} not found; run {script} first")
+        extra = pd.read_csv(extra_file, index_col="bldg_id", keep_default_na=False, na_values=[""])
+        missing_extra = set(df_attributes.index) - set(extra.index)
+        if missing_extra:
+            raise ValueError(f"{len(missing_extra)} buildings are missing in {extra_file}")
+        n_before = df_attributes.shape[1]
+        df_attributes = df_attributes.join(extra)
+        print(f"Added {df_attributes.shape[1] - n_before} attributes from {extra_file.name} "
+              f"(total {df_attributes.shape[1]})")
 
     # Attributes first, k1-k3 as the last three columns
     result = df_attributes.join(coeffs.set_index("bldg_id")[K_COLUMNS]).sort_index()

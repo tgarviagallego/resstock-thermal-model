@@ -17,8 +17,8 @@ The hyperparameters can come from the tuning script:
 Outputs (out/models/nn/):
     model.pt              network weights and architecture (torch.save)
     runs/                 TensorBoard logs (train and validation loss per epoch)
-    metrics.json          regression and binned classification metrics (R2, MAE,
-                          RMSE, accuracy, F1, ...) per split and target
+    metrics.json          regression metrics (R2, MAE, RMSE, ...)
+                          per split and target
     preprocessing.json    input preprocessing and target scaling needed to use
                           the network on new buildings
 

@@ -13,6 +13,12 @@ in/*
 # Generated output data
 out/consumption_files/
 
+# Model outputs: keep only out/models/nn and out/models/xgb
+out/models/**/optuna.db
+out/models/**/runs/
+out/models/nn_*/
+out/models/xgb_*/
+
 # Specific data file
 consultar_datos.xlsx
 

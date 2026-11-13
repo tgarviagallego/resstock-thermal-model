@@ -9,19 +9,22 @@ importance by group).
 
 GROUPS = ["envelope", "thermostat", "hvac", "household", "location"]
 
-# Prefixes of the building envelope attributes (the 34 attributes of the study)
+# Prefixes of the building envelope attributes: the ResStock ones (the 34 attributes
+# of the study) and the construction attributes taken from the HPXML files ("hpxml.")
 ENVELOPE_PREFIXES = (
     "in.sqft", "in.infiltration", "in.insulation", "in.interior_shading", "in.orientation",
-    "in.radiant", "in.roof", "out.params", "in.windows", "in.window_areas", "in.geometry",
-    "in.ground", "in.neighbors",
+    "in.radiant", "in.roof", "in.windows", "in.window_areas", "in.geometry",
+    "in.ground", "in.neighbors", "hpxml.",
 )
 
 # Attributes that never enter the models. in.county and in.city are identifiers
 # with many values (253 counties, 83 cities) that let the models memorize places
-# instead of learning the physics; the climate is already described by the climate
-# zones and the coordinates of the weather file. The rest describe appliances,
-# water heating and miscellaneous equipment (or only flag that the equipment
-# exists), with no clear effect on the indoor temperature of the building box.
+# instead of learning the physics. The weather file city and coordinates are not
+# used either: the climate enters through numeric descriptors of the weather file
+# ("climate." columns), which mean the same anywhere and do not tie the model to the
+# places it was trained on. The rest describe appliances, water heating and
+# miscellaneous equipment (or only flag that the equipment exists); adding them back
+# did not improve the validation R2 of the network.
 DROPPED_FEATURES = [
     "in.county", "in.city",
     # Miscellaneous equipment
@@ -34,8 +37,7 @@ DROPPED_FEATURES = [
     # Water heater
     "in.water_heater_efficiency", "in.water_heater_fuel", "in.water_heater_in_unit",
     "in.water_heater_location",
-    # Location: alone it explains nothing (R2 ~ 0.01) and removing it does not
-    # change the results of the models with the other groups
+    # Place of the weather file and climate zones: the climate descriptors are used instead
     "in.weather_file_latitude", "in.weather_file_longitude",
     "in.ashrae_iecc_climate_zone_2004", "in.building_america_climate_zone",
     # Ceiling fans
@@ -63,11 +65,11 @@ def feature_group(feature):
     """
     if "setpoint" in feature or "unavailable" in feature:
         return "thermostat"
-    if (feature.startswith(("in.hvac", "in.duct", "in.heating_fuel", "in.ceiling_fan",
-                            "out.params.size_", "out.params.duct"))
+    if (feature.startswith(("in.hvac", "in.duct", "in.heating_fuel", "in.ceiling_fan"))
             or "cooling_conditioned_pct" in feature):
         return "hvac"
-    if feature in ("in.county", "in.city") or "climate_zone" in feature or "weather_file" in feature:
+    if (feature in ("in.county", "in.city") or "climate_zone" in feature or "weather_file" in feature
+            or feature.startswith("climate.")):
         return "location"
     if feature.startswith(ENVELOPE_PREFIXES):
         return "envelope"

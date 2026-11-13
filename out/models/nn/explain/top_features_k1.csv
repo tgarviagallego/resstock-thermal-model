@@ -1,0 +1,16 @@
+,mean_abs_shap,group
+in.cooling_setpoint_offset_magnitude.cooling_setpoint_offset_f,0.0014452488195536488,thermostat
+in.heating_setpoint_offset_magnitude.heating_setpoint_offset_f,0.0010955615460456398,thermostat
+hpxml.roof_ua,0.0008101970670793578,envelope
+in.heating_setpoint.heating_setpoint_f,0.0007974059876249644,thermostat
+in.cooling_setpoint.cooling_setpoint_f,0.0006882955415046121,thermostat
+hpxml.envelope_ua,0.0006242876519928263,envelope
+hpxml.floor_attic_area_ft2,0.00042267948853118515,envelope
+hpxml.roof_r,0.0003944721239578327,envelope
+in.cooling_setpoint_offset_period,0.0003107090658062335,thermostat
+hpxml.roof_area_over_conditioned_ft2,0.0003014916449838113,envelope
+in.hvac_cooling_type,0.0002863976467747433,hvac
+hpxml.floor_outside_ua,0.0002669301225614145,envelope
+hpxml.slab_exposed_perimeter_ft,0.00026670314700676193,envelope
+in.geometry_wall_exterior_finish.wall_siding_type,0.00026632016823626526,envelope
+hpxml.wall_ext_frac_WoodStud,0.00024320442517426332,envelope

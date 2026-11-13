@@ -1,0 +1,16 @@
+,mean_abs_shap,group
+in.cooling_setpoint_offset_magnitude.cooling_setpoint_offset_f,8.875429321634945e-06,thermostat
+in.heating_setpoint_offset_magnitude.heating_setpoint_offset_f,5.667756798387312e-06,thermostat
+in.heating_setpoint.heating_setpoint_f,4.382162350373435e-06,thermostat
+in.cooling_setpoint.cooling_setpoint_f,3.80045168925388e-06,thermostat
+hpxml.slab_exposed_perimeter_ft,2.995234522795226e-06,envelope
+in.duct_leakage_and_insulation.duct_leakage_pct,2.5399995543855005e-06,hvac
+hpxml.slab_carpet_fraction,2.3112512465909823e-06,envelope
+in.hvac_cooling_partial_space_conditioning.cooling_conditioned_pct,2.2345944205538954e-06,hvac
+hpxml.wall_ext_ua,1.9816539834147675e-06,envelope
+in.duct_location,1.8647179434730811e-06,hvac
+hpxml.floor_outside_area_ft2,1.8402600727624694e-06,envelope
+hpxml.infiltration_aext,1.5957500010056673e-06,envelope
+hpxml.roof_ua,1.5639183530936854e-06,envelope
+hpxml.roof_area_flat_ft2,1.2938143944587646e-06,envelope
+in.hvac_cooling_type,1.2867410846292689e-06,hvac

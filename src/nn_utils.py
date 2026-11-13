@@ -207,24 +207,6 @@ def build_mlp(n_inputs, hidden_sizes, dropout, n_outputs=len(TARGETS)):
     return nn.Sequential(*layers)
 
 
-def binned_accuracy(y_pred, y_true, edges):
-    """Fraction of buildings placed in the right bin, per target.
-
-    Same definition as the accuracy of metrics_utils, but on tensors: the bin
-    of a value is the number of edges that are <= the value (np.digitize).
-
-    Args:
-        y_pred, y_true: Tensors (n_samples, n_targets), both in the same units.
-        edges: Tensor (n_edges, n_targets) with the bin edges of each target.
-
-    Returns:
-        Tensor (n_targets,) with the accuracy of each target.
-    """
-    pred_bin = (y_pred.unsqueeze(1) >= edges.unsqueeze(0)).sum(1)
-    true_bin = (y_true.unsqueeze(1) >= edges.unsqueeze(0)).sum(1)
-    return (pred_bin == true_bin).float().mean(0)
-
-
 def fit_mlp(model, x_train, y_train, x_val, y_val,
             lr, weight_decay, batch_size, max_epochs, patience, seed, on_epoch=None,
             writer=None):
@@ -247,9 +229,7 @@ def fit_mlp(model, x_train, y_train, x_val, y_val,
         on_epoch: Optional callback on_epoch(epoch, val_loss), called after every
             epoch (used by the tuning script to prune trials).
         writer: Optional TensorBoard SummaryWriter. When given, the training and
-            validation losses, the binned accuracy (quartiles of the training
-            targets, the same bins as evaluate) and the learning rate are logged
-            every epoch.
+            validation losses and the learning rate are logged every epoch.
 
     Returns:
         (best_val_loss, best_epoch, history) where history is the list of
@@ -261,11 +241,6 @@ def fit_mlp(model, x_train, y_train, x_val, y_val,
         optimizer, factor=0.5, patience=max(1, patience // 3))
     loss_fn = nn.MSELoss()
     generator = torch.Generator().manual_seed(seed)
-
-    if writer is not None:
-        quartiles = torch.tensor([0.25, 0.5, 0.75], device=y_train.device)
-        # Standardizing is increasing, so the bins are the same as in original units
-        edges = torch.quantile(y_train, quartiles, dim=0)
 
     n_train = x_train.shape[0]
     best_loss, best_epoch, best_state, history = float("inf"), 0, None, []
@@ -286,16 +261,8 @@ def fit_mlp(model, x_train, y_train, x_val, y_val,
             val_loss = loss_fn(model(x_val), y_val).item()
         if writer is not None:
             with torch.no_grad():
-                train_pred, val_pred = model(x_train), model(x_val)
-                train_loss = loss_fn(train_pred, y_train).item()
-                train_acc = binned_accuracy(train_pred, y_train, edges)
-                val_acc = binned_accuracy(val_pred, y_val, edges)
+                train_loss = loss_fn(model(x_train), y_train).item()
             writer.add_scalars("loss", {"train": train_loss, "val": val_loss}, epoch)
-            writer.add_scalars("accuracy", {"train": train_acc.mean().item(),
-                                            "val": val_acc.mean().item()}, epoch)
-            for i, target in enumerate(TARGETS):
-                writer.add_scalars(f"accuracy_{target}", {"train": train_acc[i].item(),
-                                                          "val": val_acc[i].item()}, epoch)
             writer.add_scalar("lr", optimizer.param_groups[0]["lr"], epoch)
         scheduler.step(val_loss)
         history.append(val_loss)
@@ -335,26 +302,19 @@ def predict(model, x, target_scaling):
 def evaluate(model, data, target_scaling):
     """Computes the metrics of metrics_utils per target and split (original units).
 
-    The bin edges for accuracy and F1 are the quartiles of the training set.
-
     Args:
         model: Trained network.
         data: Output of prepare_tensors.
         target_scaling: Dict target -> {"mean", "std"}.
 
     Returns:
-        Dict split -> target -> metrics (see metrics_utils.target_metrics), plus
-        the key "bin_edges" -> target -> list of edges.
+        Dict split -> target -> metrics (see metrics_utils.target_metrics).
     """
-    y_train = data["train"][2]
-    edges = {t: mu.make_bin_edges(y_train[:, i]) for i, t in enumerate(TARGETS)}
-
     metrics = {}
     for split, (x_t, _, y_orig) in data.items():
         y_pred = predict(model, x_t, target_scaling)
         metrics[split] = {
-            target: mu.target_metrics(y_orig[:, i], y_pred[:, i], edges[target])
+            target: mu.target_metrics(y_orig[:, i], y_pred[:, i])
             for i, target in enumerate(TARGETS)
         }
-    metrics["bin_edges"] = {t: e.tolist() for t, e in edges.items()}
     return metrics

@@ -1,0 +1,16 @@
+,mean_abs_shap,group
+hpxml.roof_absorptance,2.331675127538177e-07,envelope
+in.cooling_setpoint_offset_magnitude.cooling_setpoint_offset_f,2.2189957504975076e-07,thermostat
+hpxml.roof_emittance,2.1070214100028184e-07,envelope
+in.heating_setpoint.heating_setpoint_f,1.8166773325716603e-07,thermostat
+hpxml.roof_ua,1.4924771989822103e-07,envelope
+in.cooling_setpoint_offset_period,1.38434118352075e-07,thermostat
+in.heating_setpoint_offset_magnitude.heating_setpoint_offset_f,1.308831356284097e-07,thermostat
+in.cooling_setpoint.cooling_setpoint_f,1.2808564169158498e-07,thermostat
+hpxml.infiltration_aext,1.2113035623214097e-07,envelope
+hpxml.floor_other_unit_ua,1.1761906242764231e-07,envelope
+hpxml.roof_r,1.1265212639835086e-07,envelope
+hpxml.slab_exposed_perimeter_ft,1.0642487058010769e-07,envelope
+in.hvac_cooling_type,1.0614939651602892e-07,hvac
+hpxml.floor_other_unit_area_ft2,9.926509151636707e-08,envelope
+hpxml.wall_ext_area_w,9.73582202857157e-08,envelope
