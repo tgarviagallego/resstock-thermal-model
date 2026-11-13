@@ -207,5 +207,4 @@ latexmk -pdf report.tex
 - ResStock Technical Reference Guide 2025.1 (`docs/`).
 - OpenStudio-HPXML workflow inputs: https://openstudio-hpxml.readthedocs.io/en/latest/workflow_inputs.html
 - *The National Solar Radiation Data Base* (2018, `docs/`): describes the DNI/DHI data of the weather files.
-- O. Talu (2026), thesis on load flexibility under residential heating electrification in Texas (thermal model).
 - Full bibliography of the report in `docs/report/report.tex`.
