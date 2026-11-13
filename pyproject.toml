@@ -1,0 +1,22 @@
+[project]
+name = "resstock-thermal-model"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3==1.43.126",
+    "fastparquet==2026.9.0",
+    "ipykernel==7.4.0",
+    "ipython==9.18.1",
+    "matplotlib==3.11.2",
+    "numpy==2.5.4",
+    "optuna==5.0.0",
+    "pandas==3.1.1",
+    "pvlib==0.16.1",
+    "pyarrow==26.0.1",
+    "scikit-learn==1.9.1",
+    "scipy==1.18.1",
+    "shap==0.54.1",
+    "tensorboard==2.21.0",
+    "torch==2.11.0",
+    "xgboost==3.4.1",
+]

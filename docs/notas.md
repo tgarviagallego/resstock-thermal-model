@@ -27,3 +27,5 @@ Las areas de los HPXML están en ft2. El area del objeto <Wall> en los HPXML inc
     Warning: Missing square footage for building 510095
     
     [1228, 101359, 118827, 155955, 167232, 198129, 198264, 201432, 206417, 268503, 329488, 350441, 388694, 417212, 450358, 468325, 510095]
+
+los edificios 23863, 95260 y 467843 no tienen ninguna entrada para k3: no tienen carga de calefaccion ni refrigeracion (out.load.heating/cooling.energy_delivered..kbtu todo NaN), ni agua caliente ni personas (NaN), y su iluminacion y equipos son 0 todo el anyo. El regresor de k3 (calefaccion + ganancias internas - refrigeracion) es entonces identicamente cero, k3 es indeterminado (no es 0) y queda en NaN, aunque k1 y k2 si se estiman. En create_regression_coefficients.py se saltan con un aviso los edificios cuyas 6 entradas de k3 son NaN, inexistentes o 0 a la vez; un NaN en alguna de ellas por separado (p. ej. sin aire acondicionado) se trata como 0 y el edificio se mantiene. Los edificios sin k3 se eliminan de out/features/building_attributes.csv, que queda con 42825 edificios.

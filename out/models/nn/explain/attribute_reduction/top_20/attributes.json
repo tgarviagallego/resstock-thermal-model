@@ -1,0 +1,22 @@
+[
+  "in.cooling_setpoint_offset_magnitude.cooling_setpoint_offset_f",
+  "in.heating_setpoint_offset_magnitude.heating_setpoint_offset_f",
+  "in.heating_setpoint.heating_setpoint_f",
+  "in.cooling_setpoint.cooling_setpoint_f",
+  "hpxml.roof_ua",
+  "hpxml.slab_exposed_perimeter_ft",
+  "in.cooling_setpoint_offset_period",
+  "hpxml.roof_r",
+  "hpxml.envelope_ua",
+  "hpxml.roof_absorptance",
+  "in.duct_leakage_and_insulation.duct_leakage_pct",
+  "hpxml.roof_emittance",
+  "hpxml.slab_carpet_fraction",
+  "in.hvac_cooling_type",
+  "hpxml.infiltration_aext",
+  "in.geometry_wall_exterior_finish.wall_siding_type",
+  "hpxml.floor_attic_area_ft2",
+  "in.hvac_cooling_partial_space_conditioning.cooling_conditioned_pct",
+  "hpxml.floor_outside_area_ft2",
+  "hpxml.wall_ext_frac_WoodStud"
+]

@@ -1,0 +1,229 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage[font=small]{caption}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+
+\title{Explaining a Neural Network that Predicts the Thermal Parameters\\of Texas Residential Buildings}
+\author{Teresa Garvía Gallego \\ \small XAI -- Final Project, 2026/2027}
+\date{}
+
+\begin{document}
+\maketitle
+
+
+\section{Introduction}
+Using simulation programs such as EnergyPlus~\cite{energyplus} to model energy consumption in buildings is common practice. It allows the user (e.g., an engineer, architect or researcher) to predict a building's thermal behavior before or after construction, making it possible to iterate over different versions of the same model and to optimize and validate consumption. However, these programs take a long time to run even for a single building, let alone thousands or millions. For a study over a huge area, the computing time becomes prohibitive. This is the motivation for the project: would it not be valuable to develop a surrogate neural network that replaces these simulation programs, preserving their accuracy while reducing execution time?
+
+\section{Data}
+\label{sec:data}
+We use the ResStock 2025 Release 1 dataset~\cite{resstock2025,wilson2022} (AMY 2018, i.e., actual meteorological year 2018, which considers cloudiness~\cite{sengupta2018}), a model of the U.S.\ residential building stock funded by the U.S.\ Department of Energy and developed and maintained by the National Laboratory of the Rockies (NLR, formerly NREL). It consists of a large number of simulated building models, each one representing a group of real dwellings that share a set of characteristics, which are sampled from national survey data. The data can be downloaded from the OEDI repository (see the dataset reference), although the scripts in \texttt{src/get\_data/} automate the process. Be aware that the download requires a large amount of disk space (about 380 GB), so make sure enough storage is available beforehand. We also use the building energy models (HPXML files), because they provide more detailed attributes than the metadata published in the ResStock documentation~\cite{resstock_trg}, which is a condensed version of the HPXML.
+
+For the scope of this project, we restrict the study to the buildings located in Texas (42,828 buildings).
+
+There are 223 candidate attributes (i.e., the ones that are used as inputs for the EnergyPlus model that generated ResStock data). We discard the ones related to the county and city to prevent the model memorizing places, and appliances, lighting, water heating and miscellaneous equipment because they only determine how much heat is generated inside the building, which is an input of Equation~\ref{eq:thermal} and not a property of it. They are classified into five groups:
+\begin{itemize}
+  \item \textbf{Envelope} (141): constructive attributes of the building: geometry, insulation, windows, roof, infiltration and neighbors from ResStock (39 attributes), and 102 exact values from the HPXML files (areas, $U$ and $R$ values, absorptance, SHGC and shading of every surface by orientation, volume, slab, foundation and floors).
+  \item \textbf{HVAC} (14): the heating and cooling equipment (type, efficiency, fuel and ducts), but not the heating and cooling load series, which are simulation outputs.
+  \item \textbf{Thermostat} (10): heating and cooling setpoints, their night setbacks (offset and period) and the days in which each system is unavailable.
+  \item \textbf{Climate} (13): descriptors of the weather file, such as degree-days, mean, winter and summer temperature, humidity, wind and mean solar irradiance.
+  \item \textbf{Household} (4): number of bedrooms and occupants and plug loads.
+\end{itemize}
+
+\section{Thermal parameters}
+\label{sec:thermal}
+The prediction targets are generated following the work of Talu~\cite{talu2026}, where the indoor temperature of a building is approximated as
+\begin{equation}
+T_{in}(t) - T_{in}(t-1) = k_1\,\bigl[T_{out}(t-1) - T_{in}(t-1)\bigr] + k_2\,Q_{rad}(t) + k_3\,Q_{IHG}(t-1), \qquad k_1, k_2, k_3 \ge 0,
+\label{eq:thermal}
+\end{equation}
+where $T_{in}$ and $T_{out}$ are the indoor and outdoor temperatures, $Q_{rad}$ is the solar radiation reaching the building and $Q_{IHG}$ is the net internal heat gain, computed as the heating load plus the lighting, equipment and occupancy gains minus the cooling load. We fit the equation separately for every building by constrained least squares, so each building has its own $k_1$, $k_2$ and $k_3$. Their distribution is shown in Figure~\ref{fig:coeff_hist}.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/coefficient_histograms.png}
+\caption{Distribution of the thermal coefficients $k_1$, $k_2$ and $k_3$ over the 42,825 buildings. The x axis stops at the 99th percentile of each coefficient. The dashed line is the median and the red line is the mean.}
+\label{fig:coeff_hist}
+\end{figure}
+
+The coefficients have a physical meaning. The continuous equation of the energy balance of a single thermal node would be
+\begin{equation}
+C\,\frac{dT_{in}}{dt} = UA\,(T_{out}-T_{in}) + \alpha\,Q_{rad} + Q_{IHG},
+\end{equation}
+where $C$ is the effective thermal capacitance of the building, $UA$ the conductance of its envelope (transmittance $U$ times area $A$) and $\alpha$ the fraction of the solar radiation that ends up as heat inside. Defining our three coefficients $k_1$, $k_2$ and $k_3$ depending on $C$, $U$, $A$ and $\alpha$
+\begin{equation}
+k_1=\frac{UA\,\Delta t}{C}, \qquad k_2=\frac{\alpha\,\Delta t}{C}, \qquad k_3=\frac{\Delta t}{C}.
+\end{equation}
+So $k1$ grows with the heat exchange through the envelope, $k_3$ is the inverse of the thermal capacitance (the less thermal mass, the more the building warms up with the same heat) and $k_2$ combines the solar gain with that capacitance.
+
+\section{Model: multilayer perceptron}
+\label{sec:mlp}
+We have trained a multilayer perceptron to predict the three coefficients at the same time. Every hidden layer is a linear layer followed by batch normalization, a SiLU activation and dropout. We train with AdamW and the mean squared error on the standardized targets, and split the data into training, validation and test sets (70\%, 15\% and 15\%, respectively). To tune its hyperparameters on the validation set, such as the number and size of the hidden layers, the learning rate or the weight decay, we did not use the classic cross-validated grid search. Instead, we used Optuna~\cite{akiba2019}. Its advantage is that the search space is not a static grid: given a range for each hyperparameter, the Tree-structured Parzen Estimator (TPE) algorithm learns which combinations of hyperparameters give the lowest loss and adapts the search to try combinations close to them, always inside the given ranges.
+\begin{table}[ht]
+\centering
+\caption{Hyperparameter search space of the MLP and best values found (Optuna, 50 trials).}
+\label{tab:hyperparams}
+\begin{tabular}{llc}
+\toprule
+Hyperparameter & Search range & Best value \\
+\midrule
+Number of hidden layers & $\{1, 2, 3\}$ & 3 \\
+Width of the first layer & $\{32, 64, 128, 256\}$ & 128 \\
+Shrink factor between layers & $\{1.0, 0.5\}$ & 1.0 (constant width) \\
+Dropout & $[0.1,\,0.6]$ & 0.134 \\
+Learning rate & $[10^{-4},\,10^{-2}]$ (log scale) & $8.19\times10^{-4}$ \\
+Weight decay & $[10^{-4},\,10^{-1}]$ (log scale) & $2.04\times10^{-3}$ \\
+Batch size & $\{128, 256, 512, 1024\}$ & 128 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:hyperparams} shows the search range for each hyperparameter and the best value found for each of them. Table~\ref{tab:perf} shows the performance of the final network. The Spearman correlation compares the ranking of the predicted values with the ranking of the true values, so it measures whether the model orders the buildings correctly even when it misses the exact value. There is a clear gap between the $R^2$ of the training and validation sets (around 0.05--0.13), but it is smaller than that of the first network we trained, which had more hidden layers. By reducing the capacity of the network and increasing the regularization, the gap shrank. The difference between validation and test is small, which suggests that the model generalizes correctly. We added the column MAE/mean (\%) because, given the scale of the coefficients, the MAE on test is difficult to interpret. The coefficient with the largest MAE percentage is $k_2$, which suggests that it is the noisiest target and the hardest to predict. It was also the hardest in the other models we trained, so the cause may be the choice of attributes rather than the model.
+\begin{table}[h]
+\centering
+\caption{MLP performance (metrics in original units).}
+\label{tab:perf}
+\begin{tabular}{lcccccc}
+\toprule
+Target & $R^2$ train & $R^2$ val & $R^2$ test & Spearman test & MAE test & MAE / mean (\%) \\
+\midrule
+$k_1$ & 0.974 & 0.927 & 0.922 & 0.958 & $7.14\times10^{-4}$ & 18.4 \\
+$k_2$ & 0.982 & 0.852 & 0.841 & 0.901 & $2.88\times10^{-7}$ & 31.6 \\
+$k_3$ & 0.976 & 0.891 & 0.893 & 0.954 & $4.99\times10^{-6}$ & 21.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Explainability techniques and results}
+\label{sec:xai}
+The model seems well fitted but even if it achieves promising results, it could be useless if the network has not learned the physical relationships between the attributes and the coefficients (e.g., $k_2$ increases when the sun shines on a larger surface). Because of that, we need to apply explainability techniques to check whether these interactions are physically plausible.
+
+The network is a black box with 182 numerical and categorical inputs and three outputs, so we need model-agnostic methods, which only use its predictions.
+
+\subsection{Global explanations}
+ We choose SHAP because a single tool gives us the global importance of the attributes, the direction of their effect (which we need to check whether the relationships are physically plausible) and the explanation of an individual building, and because the contributions of the attributes add up to the prediction. We complement it with permutation importance because it answers a different question: not how much an attribute pushes the prediction, but how much the performance of the model drops when its information is destroyed. If both methods agree, the conclusion is more reliable, and if they disagree, we learn which measure of importance we are using.
+First, we study the average behavior of the model. We use global SHAP to measure the importance of each group of attributes, that is, their contribution to the model's predictions. Since the model is not a tree-based model, we cannot use the exact TreeSHAP. We use the permutation explainer instead. Its results are shown in Figure~\ref{fig:global}(a).
+\begin{figure}[t]
+\centering
+\begin{tabular}{@{}cc@{}}
+\includegraphics[width=0.38\textwidth]{figures/group_importance.png} &
+\includegraphics[width=0.46\textwidth]{figures/shap_summary_k2.png} \\
+(a) Importance by group & (b) SHAP values for $k_2$ (top 15 attributes)
+\end{tabular}
+\caption{Global SHAP explanations of the MLP. In (b), red means a high value of the attribute and gray a categorical attribute.}
+\label{fig:global}
+\end{figure}
+The household, location and HVAC groups are the least important for the predictions whereas the envelope is the main group, followed by the thermostat. It is a good sign that the envelope is the most important group, because we wanted to connect the building's attributes with the coefficients. Nevertheless, the envelope has the largest share in $k_2$ whereas we expected it to be $k_1$, which is related to the heat exchange of the building with the outdoors. We expected a larger contribution of the envelope for that coefficient. The coefficient $k_2$ is related with the solar radiation that reaches the building (i.e., the amount of solar radiation that goes through the walls and windows and becomes heat). The coefficient least influenced by the envelope should be $k_3$ because it should only consider the heat generated inside the building, but it has a similar contribution to $k_1$. That's a surprising result that deserves a closer look.
+
+In the rest of this report we focus on $k_2$. Even though it is related to the envelope, we expected it to depend mainly on certain attributes, such as the windows or the roof properties, rather than on the whole envelope. According to SHAP, the most important attributes are \texttt{roof\_absorptance}, \texttt{cooling\_setpoint\_offset\_f} and \texttt{roof\_emittance}. When \texttt{roof\_absorptance} or \texttt{roof\_emittance} decreases, the predicted $k_2$ increases, and vice versa. This is the opposite of what we expected physically: a higher absorptance means more solar heat absorbed by the roof, and therefore a higher $k_2$. The reason might be that \texttt{roof\_absorptance} is a property read from the HPXML files, so it could be missing for some of the buildings and set to 0 by default. So this attribute is becoming more of an indicator of whether the building has a roof, instead of showing how the roof reacts to the sun.
+
+Relying on a single method is risky so we decided to compare SHAP with grouped permutation importance. Figure~\ref{fig:group_permutation} shows the groups that matter the most for the performance of the model, not for its predictions. Comparing Figures~\ref{fig:global}(a) and ~\ref{fig:group_permutation} we notice that they disagree for $k_1$ and $k_3$. According to the grouped permutation importance results, \texttt{thermostat} is the most important group, the one with the highest impact on the performance of the model. On the other hand, SHAP adds up the small contributions of each individual envelope attribute,
+while permuting a group measures what the model loses without it. Therefore, whether the envelope is the main group
+depends on how we measure importance.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/group_permutation.png}
+    \caption{Grouped permutation importance}
+    \label{fig:group_permutation}
+\end{figure}
+
+\subsection{Local explanation}
+To understand how the model makes one individual prediction, we use the SHAP waterfall plot (Figure~\ref{fig:local}(a)). The plot starts at the average prediction of the model for $k_2$ and shows how each attribute pushes the prediction up or down until it reaches the final value for this building. The predicted $k_2$ is well below the average, and almost all the attributes shown push it down. The largest pushes come from the heating setpoint, the night setback of the cooling setpoint, the roof absorptance, the roof R-value and the area of floor over the outdoors. It is interesting that a roof absorptance of 0.9 lowers the prediction, which is again the opposite of what we expect physically and agrees with what we saw in the global explanation: the network is using this attribute to recognize that the building has a roof, not to measure how much solar heat the roof absorbs. Only a few attributes push the prediction up, mainly the 171 remaining attributes together, each of them with a very small contribution. We must remember that SHAP explains the prediction of the model, not the real value of the coefficient, so it tells us what the network is using to predict, not whether the prediction is right.
+
+\begin{figure}[t]
+\centering
+\begin{tabular}{@{}cc@{}}
+\includegraphics[width=0.56\textwidth]{figures/shap_waterfall_k2.png} &
+\includegraphics[width=0.4\textwidth]{figures/deletion_curve.png} \\
+(a) Waterfall, building 234784 ($k_2$) & (b) Faithfulness test
+\end{tabular}
+\caption{(a) Local SHAP explanation (units of $10^{-7}$). (b) Mean $R^2$ of the three outputs when attributes are shuffled in different orders.}
+\label{fig:local}
+\end{figure}
+
+\subsection{Evaluation and sanity checks}
+So far, we have used the explanations as if they were correct. However, an explanation can look reasonable and still be unreliable, so before drawing conclusions we apply a set of sanity checks to see how much we can trust SHAP. We use two of them:
+\begin{itemize}
+  \item \textbf{Faithfulness.} If the SHAP ranking is correct, shuffling the attributes it considers the most important should hurt the model much more than shuffling random or unimportant ones. Figure~\ref{fig:local}(b) shows that this is what happens: the performance of the model collapses after shuffling only a few of the most important attributes, decreases slowly with random attributes and does not change when we shuffle the least important ones. So the SHAP ranking reflects what the network actually uses.
+  \item \textbf{Parameter randomization.} If an explanation depends on what the network has learned, it should change when we destroy its weights~\cite{adebayo2018}. We re-initialize the layers of the network one by one, starting from the output, and compare the new SHAP ranking with the original one (Table~\ref{tab:param_rand}). The model stops predicting after randomizing the first layer, but the SHAP ranking is only partly destroyed: the correlation with the original ranking decreases gradually and is only low when all the layers are randomized. So part of the ranking does not depend on what the network has learned, but on the inputs and their scale, and we must be careful when interpreting it.
+\end{itemize}
+\begin{table}[ht]
+\centering
+\caption{Parameter randomization. $R^2$ is the mean over the three coefficients on 2,000 test buildings, and the Spearman correlation compares the SHAP ranking of the randomized network with that of the trained one (100 test buildings).}
+\label{tab:param_rand}
+\begin{tabular}{cccccc}
+\toprule
+Layers randomized & $R^2$ test & Spearman $k_1$ & Spearman $k_2$ & Spearman $k_3$ \\
+\midrule
+0 (trained model) & 0.877 & 1.000 & 1.000 & 1.000 \\
+1 & 0.128 & 0.905 & 0.752 & 0.905 \\
+2 & $-0.006$ & 0.651 & 0.693 & 0.780 \\
+3 & $-0.018$ & 0.490 & 0.640 & 0.550 \\
+4 & $-0.016$ & 0.249 & 0.233 & 0.313 \\
+\bottomrule
+\end{tabular}
+\end{table}
+Taken together, these checks tell us that SHAP is faithful to the model, but that it explains the model together with the data. A surprising explanation, such as the one for the roof absorptance, can therefore reveal a shortcut learned from the data and not a physical relationship.
+
+\section{Actions and insights}
+\label{sec:actions}
+
+\subsection{Model improvement}
+The faithfulness test showed that shuffling the least important attributes does not change the predictions of the network. Moreover, many attributes are strongly correlated (e.g., the roof absorptance and emittance). Because of that, the list of 182 attributes could be drastically reduced. If we rank the attributes with SHAP and we train again the network with only the 40 and the 20 most important ones, we get the results shown in Table~\ref{tab:reduction}. The model still explains most of the variance with 40 attributes, but it is not as good as with all of them, and $k_2$ is the coefficient that suffers the most, as we had anticipated before by saying it is the hardest to predict. So the attributes we remove are not completely redundant: the information they carry is not the same as what the network uses when it is trained with all of them. Reducing the list has a cost in accuracy so there is a trade-off between accuracy and how difficult it is to collect each attribute.
+\begin{table}[ht]
+\centering
+\caption{$R^2$ on the test set when the network is trained with fewer attributes (ranking computed on validation buildings).}
+\label{tab:reduction}
+\begin{tabular}{lcccc}
+\toprule
+Attributes & $k_1$ & $k_2$ & $k_3$ & Mean \\
+\midrule
+All (182) & 0.922 & 0.841 & 0.893 & 0.886 \\
+Top 40 & 0.848 & 0.736 & 0.850 & 0.811 \\
+Top 20 & 0.815 & 0.675 & 0.801 & 0.764 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The explanations also show that the data has to be revised. The HPXML attributes are set to 0 when the building does not have the element. This is correct for an area, but not for a property such as the roof absorptance, because 0 is not a physical value for it. The network uses these zeros to recognize apartments without a roof, instead of learning how the roof affects $k_2$. We verified that there are no missing values in the inputs (the categorical attributes use the category \texttt{None}, which is a real value), but only because the missing HPXML elements were replaced by a number. This does not solve the problem: it creates a different one, because the model can learn relationships that do not exist. We therefore propose to use only attributes that exist in all the buildings, to check that no missing value has been replaced by a default number, and to train the model again without them, comparing the results with the current ones, especially for $k_2$.
+
+\subsection{Domain insights}
+To see which parts of the building matter the most once the thermostat and the HVAC system are taken into account, we only look at the SHAP importance of the envelope attributes (Figure~\ref{fig:envelope}). For $k_1$, the most important attributes are the roof UA and the envelope UA, followed by the roof R-value. This is coherent with the physics, because $k_1$ is proportional to $UA$, and it suggests that roof insulation and the general level of insulation are the most useful to reduce the heat exchange of the building with the outdoors. For $k_2$, the roof absorptance and the roof emittance dominate, but as we saw before they mostly tell the model whether the building has a roof, so $k_2$ seems to describe more the type of building than how the roof reacts to the sun. For $k_3$, the slab perimeter and the carpet fraction of the slab are the first attributes, which might be related to the thermal mass of the building, although we are not sure. 
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/envelope_importance.png}
+\caption{Top 10 envelope attributes by mean $|$SHAP$|$ for each coefficient.}
+\label{fig:envelope}
+\end{figure}
+
+\section{Discussion}
+\label{sec:discussion}
+The explanations we obtained are useful, but they have to be interpreted carefully. As we have studied before, SHAP is faithful to the model. Shuffling the attributes it ranks first destroys the performance. However, the parameter randomization shows that part of its ranking depends on the data and not on what the network has learned. The importance of the groups also depends on the method: SHAP gives the largest share to the envelope because it adds up its many attributes, while grouped permutation gives more importance to the thermostat.
+
+Nevertheless, this study has its limitations. For example, the coefficients come from a simplified shoebox model with a single indoor temperature, so they are simulated values not empirical ones and they depend on the thermostat as much as on the envelope. We only use buildings from Texas and a single weather year, so we do not know whether the results will generalize to other regions. Also, many attributes are correlated, so SHAP shares the importance among them. Finally, the replacement of missing elements by 0 distorts some attributes, as explained before.
+
+The explanations can also be misinterpreted by a stakeholder. The roof absorptance, for example, could be taken as a measure that reduces or increases $k_2$ when the network is actually using it as an indicator of the type of building. The what-if analyses are predictions of the model and not causal effects, and the explanation of a single building describes the model, not the real value, so it can be wrong when the prediction is wrong.
+
+As future work, the first step would be to train the model again with the revised attributes, without default values and with fewer attributes. We could also train separate models for different types of buildings, confirm the recommendations of the model with EnergyPlus simulations, use explanation methods that take into account correlated attributes, and extend the study to other states.
+
+% =====================================================================
+\begin{thebibliography}{9}
+\bibitem{energyplus} U.S.\ Department of Energy (n.d.). \emph{EnergyPlus} [Software]. \url{https://energyplus.net/}. Accessed November 12, 2026.
+\bibitem{resstock2025} A.~Parker \emph{et al.} (2025). \emph{ResStock 2025 Release 1} [Dataset]. Open Energy Data Initiative (OEDI), National Laboratory of the Rockies (NREL). \url{https://doi.org/10.25984/1876417}. Release \texttt{2025/resstock\_amy2018\_release\_1}, CC-BY-4.0. Data include information from the ResStock\texttrademark{} dataset developed by NREL with funding from the U.S.\ Department of Energy.
+\bibitem{resstock_trg} J.~Reyna \emph{et al.} (2025). \emph{ResStock Technical Reference Documentation, Active Development Version} [Technical report]. National Laboratory of the Rockies. \url{https://natlabrockies.github.io/ResStock.github.io/assets/trd/ResStockTechnicalReferenceGuide_2025_1.pdf}
+\bibitem{talu2026} O.~Talu (2026). \emph{Assessing the Potential of Load Flexibility under Residential Heating Electrification in Texas}. M.S.\ thesis in Technology and Policy, Massachusetts Institute of Technology. Unpublished; provided by P.~Due\~nas (thesis supervisor).
+\bibitem{wilson2022} E.~J.~H. Wilson \emph{et al.} (2022). \emph{End-Use Load Profiles for the U.S.\ Building Stock: Methodology and Results of Model Calibration, Validation, and Uncertainty Quantification}. NREL. \url{https://doi.org/10.2172/1854582}
+\bibitem{sengupta2018} M.~Sengupta \emph{et al.} (2018). The National Solar Radiation Data Base (NSRDB). \emph{Renewable and Sustainable Energy Reviews}, 89, 51--60.
+\bibitem{akiba2019} T.~Akiba, S.~Sano, T.~Yanase, T.~Ohta and M.~Koyama (2019). Optuna: a next-generation hyperparameter optimization framework. \emph{Proc.\ KDD}.
+\bibitem{adebayo2018} J.~Adebayo, J.~Gilmer, M.~Muelly, I.~Goodfellow, M.~Hardt and B.~Kim (2018). Sanity checks for saliency maps. \emph{Advances in Neural Information Processing Systems}, 31.
+\end{thebibliography}
+\end{document}

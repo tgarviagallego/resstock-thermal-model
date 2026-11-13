@@ -6,11 +6,18 @@ TX_upgrade0_small.csv
 in/TX_upgrade0.csv
 consultar_datos.xlsx
 
-# Input data
-in/
+# Input data (only the ResStock metadata parquet is versioned)
+in/*
+!in/TX_upgrade0.parquet
 
 # Generated output data
 out/consumption_files/
+
+# Model outputs: keep only out/models/nn and out/models/xgb
+out/models/**/optuna.db
+out/models/**/runs/
+out/models/nn_*/
+out/models/xgb_*/
 
 # Specific data file
 consultar_datos.xlsx

@@ -1,0 +1,19 @@
+# Direct dependencies of the project (for pip users). With uv use `uv sync` instead,
+# which installs the exact versions of uv.lock (see the README).
+# torch is the PyPI build (CPU on Windows/macOS); for a GPU see the README.
+numpy==2.5.4
+pandas==3.1.1
+scipy==1.18.1
+scikit-learn==1.9.1
+matplotlib==3.11.2
+torch==2.11.0
+shap==0.54.1
+optuna==5.0.0
+xgboost==3.4.1
+pvlib==0.16.1
+boto3==1.43.126
+pyarrow==26.0.1
+fastparquet==2026.9.0
+tensorboard==2.21.0
+ipython==9.18.1
+ipykernel==7.4.0
