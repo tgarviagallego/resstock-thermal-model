@@ -5,8 +5,8 @@ out/features/building_attributes.csv (see build_building_attributes.py). Inputs
 are standardized (numeric) and one-hot encoded (text); the targets are
 standardized with the training set and the loss is the mean squared error on
 them. The validation set is used for early stopping and the test set only for
-the final metrics. The split is the same as in train_xgb.py (XGBoost), so
-both models can be compared on the same test buildings.
+the final metrics. The split is reproducible (fixed seed), so every run is
+evaluated on the same test buildings.
 
 Training runs on the GPU (CUDA) when available and on the CPU otherwise.
 

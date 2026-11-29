@@ -1,8 +1,8 @@
 """Shared code for the neural network scripts (train_nn.py and tune_nn.py).
 
-Data handling mirrors train_xgb.py (same file, same constant-column removal,
-same random split with the same seed), so the neural network and the XGBoost
-models are evaluated on exactly the same test buildings.
+Data handling: it reads the building attributes table, removes the constant
+columns and makes a random split by building with a fixed seed, so every run
+is evaluated on exactly the same test buildings.
 
 The network is a multilayer perceptron with one input per (standardized)
 numeric attribute plus one-hot columns for the categorical attributes, and
@@ -76,8 +76,7 @@ def load_data(groups=None):
 def split_data(X, y, val_size, test_size, seed):
     """Random train / validation / test split by building.
 
-    Uses the same procedure and seed as train_xgb.py, so the splits are
-    identical to the XGBoost ones.
+    The fixed seed makes the splits reproducible across runs.
 
     Returns:
         Dict with the keys "train", "val" and "test", each an (X, y) tuple.
