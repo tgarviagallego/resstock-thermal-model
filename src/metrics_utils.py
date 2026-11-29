@@ -1,4 +1,4 @@
-"""Evaluation metrics shared by the XGBoost and neural network scripts.
+"""Evaluation metrics used by the neural network scripts.
 
 The task is a regression (k1, k2, k3 are continuous), so the metrics are the
 regression ones: R2, MAE, RMSE, median absolute error and the Spearman
