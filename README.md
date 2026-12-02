@@ -58,7 +58,7 @@ ResStock 2025 Release 1 (AMY 2018), Texas, `upgrade=0`, downloaded from the OEDI
 | `in/hpxml/bldg<id>-up00/` | EnergyPlus inputs per building: `home.xml` (HPXML), `in.idf`, `in.osm`, `in.schedules.csv`. | no |
 | `in/TX_weather_data/` | Hourly weather CSV of a subset of stations. | no |
 | `out/consumption_files/<id>-0.parquet` | 15-minute simulation results and weather per building (only used to build the labels). | no |
-| `out/thermal_model/` | Regression coefficients per building (labels). | no |
+| `out/thermal_model/` | Regression coefficients per building (labels). | yes |
 | `out/features/building_attributes.csv` | One row per building: 182 attributes plus the labels k1, k2, k3. | yes |
 | `out/models/nn/` | Trained MLP, metrics, hyperparameters and explanation tables (`explain/`). | yes |
 
@@ -167,7 +167,7 @@ take a few minutes. It writes the tables to `out/models/nn/explain/` and the fig
 `docs/report/figures/`.
 
 `notebooks/coefficient_histograms.ipynb` reads the coefficients from `out/thermal_model/`, which is
-generated in step 2 of option B.
+also versioned.
 
 ### Option B: the whole pipeline from the raw data (needs about 380 GB)
 
